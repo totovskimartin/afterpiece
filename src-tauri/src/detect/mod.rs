@@ -1,0 +1,78 @@
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod games;
+
+#[cfg(windows)]
+mod windows_detect;
+
+use crate::icon::{color_hex, identicon_png, official_icon_png, png_to_base64};
+use crate::models::GameInfo;
+
+pub fn detect_foreground_game() -> Option<GameInfo> {
+    #[cfg(windows)]
+    {
+        return windows_detect::detect();
+    }
+    #[cfg(not(windows))]
+    {
+        Some(synthetic_game())
+    }
+}
+
+pub fn wgc_available() -> bool {
+    #[cfg(windows)]
+    {
+        crate::capture::dxgi::wgc_available()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn synthetic_game() -> GameInfo {
+    decorate(GameInfo {
+        name: "Counter-Strike 2".into(),
+        process: "cs2.exe".into(),
+        exe_path: r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe".into(),
+        pid: 0,
+        hwnd: 0,
+        source: "steam".into(),
+        color: "#f3a11a".into(),
+        icon_png_base64: None,
+        is_game: true,
+        steam_app_id: Some(730),
+    })
+}
+
+pub fn decorate(mut game: GameInfo) -> GameInfo {
+    if let Some(known) = games::resolve(&game.name, &game.process) {
+        if game.color.is_empty() {
+            game.color = known.color.into();
+        }
+        if game.steam_app_id.is_none() {
+            game.steam_app_id = known.steam_app_id;
+        }
+    }
+    if game.color.is_empty() {
+        game.color = color_hex(&game.name);
+    }
+    if let Some(png) = official_icon_png(&game.name, &game.process) {
+        game.icon_png_base64 = Some(png_to_base64(&png));
+    } else if game.icon_png_base64.is_none() {
+        let png = identicon_png(&game.name);
+        game.icon_png_base64 = Some(png_to_base64(&png));
+    }
+    game
+}
+
+pub fn still_alive(game: &GameInfo) -> bool {
+    #[cfg(windows)]
+    {
+        windows_detect::pid_alive(game.pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = game;
+        true
+    }
+}

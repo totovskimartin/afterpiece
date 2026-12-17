@@ -1,0 +1,107 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream};
+
+const MAX_SECONDS: u32 = 60;
+
+#[derive(Clone)]
+pub struct AudioBuffer {
+    pub sample_rate: u32,
+    pub channels: u16,
+    samples: VecDeque<i16>,
+    max_samples: usize,
+}
+
+impl AudioBuffer {
+    pub fn new(sample_rate: u32, channels: u16) -> Self {
+        let channels = channels.max(1);
+        let max_samples = sample_rate as usize * channels as usize * MAX_SECONDS as usize;
+        Self {
+            sample_rate,
+            channels,
+            samples: VecDeque::with_capacity(max_samples.min(1_000_000)),
+            max_samples,
+        }
+    }
+
+    pub fn push_i16(&mut self, data: &[i16]) {
+        self.samples.extend(data.iter().copied());
+        while self.samples.len() > self.max_samples {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn snapshot_last(&self, seconds: u32) -> Vec<i16> {
+        let want = self.sample_rate as usize * self.channels as usize * seconds.max(1) as usize;
+        let skip = self.samples.len().saturating_sub(want);
+        self.samples.iter().skip(skip).copied().collect()
+    }
+}
+
+pub fn start_microphone(buffer: Arc<Mutex<AudioBuffer>>) -> Result<Stream, String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "No microphone found".to_string())?;
+    let config = device
+        .default_input_config()
+        .map_err(|e| format!("Mic config: {e}"))?;
+    let sample_rate = config.sample_rate().0;
+    let channels = config.channels();
+    {
+        let mut buf = buffer.lock().map_err(|e| e.to_string())?;
+        *buf = AudioBuffer::new(sample_rate, channels);
+    }
+    let err_fn = |err| eprintln!("mic stream error: {err}");
+    let stream = match config.sample_format() {
+        SampleFormat::F32 => device
+            .build_input_stream(
+                &config.into(),
+                move |data: &[f32], _| {
+                    let pcm: Vec<i16> = data
+                        .iter()
+                        .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                        .collect();
+                    if let Ok(mut buf) = buffer.lock() {
+                        buf.push_i16(&pcm);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Mic stream: {e}"))?,
+        SampleFormat::I16 => device
+            .build_input_stream(
+                &config.into(),
+                move |data: &[i16], _| {
+                    if let Ok(mut buf) = buffer.lock() {
+                        buf.push_i16(data);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Mic stream: {e}"))?,
+        SampleFormat::U16 => device
+            .build_input_stream(
+                &config.into(),
+                move |data: &[u16], _| {
+                    let pcm: Vec<i16> = data
+                        .iter()
+                        .map(|s| (*s as i32 - 32768) as i16)
+                        .collect();
+                    if let Ok(mut buf) = buffer.lock() {
+                        buf.push_i16(&pcm);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("Mic stream: {e}"))?,
+        other => return Err(format!("Unsupported mic format {other}")),
+    };
+    stream.play().map_err(|e| format!("Mic start: {e}"))?;
+    Ok(stream)
+}
