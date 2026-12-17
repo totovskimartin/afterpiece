@@ -4,7 +4,7 @@ Windows desktop app for saving the last stretch of gameplay and trimming it afte
 
 ## Install
 
-Download the latest installer from [Releases](https://github.com/totovskimartin/game-capture/releases). Run `Afterpiece_*_x64-setup.exe`. An MSI build is attached to the same release.
+Download the latest installer from [Releases](https://github.com/totovskimartin/afterpiece/releases). Run `Afterpiece_*_x64-setup.exe`. An MSI build is attached to the same release.
 
 The installer is per-user and does not need administrator rights. Clips are saved to `Videos\Afterpiece`.
 
