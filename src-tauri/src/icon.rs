@@ -76,66 +76,6 @@ pub fn jpeg_to_base64(jpeg: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(jpeg)
 }
 
-macro_rules! bundled_png {
-    ($file:expr) => {
-        include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../src/assets/games/",
-            $file
-        ))
-    };
-}
-
-pub fn official_icon_png(name: &str, process: &str) -> Option<Vec<u8>> {
-    let game = crate::detect::games::resolve(name, process)?;
-    let bytes: &[u8] = match game.slug {
-        "cs2" => bundled_png!("cs2.png"),
-        "valorant" => bundled_png!("valorant.png"),
-        "lol" => bundled_png!("lol.png"),
-        "fortnite" => bundled_png!("fortnite.png"),
-        "ow2" => bundled_png!("ow2.png"),
-        "apex" => bundled_png!("apex.png"),
-        "gtav" => bundled_png!("gtav.png"),
-        "elden-ring" => bundled_png!("elden-ring.png"),
-        "witcher3" => bundled_png!("witcher3.png"),
-        "cyberpunk" => bundled_png!("cyberpunk.png"),
-        "dota2" => bundled_png!("dota2.png"),
-        "minecraft" => bundled_png!("minecraft.png"),
-        "rocket-league" => bundled_png!("rocket-league.png"),
-        "destiny2" => bundled_png!("destiny2.png"),
-        "wow" => bundled_png!("wow.png"),
-        "hearthstone" => bundled_png!("hearthstone.png"),
-        "starfield" => bundled_png!("starfield.png"),
-        "helldivers2" => bundled_png!("helldivers2.png"),
-        "palworld" => bundled_png!("palworld.png"),
-        "dbd" => bundled_png!("dbd.png"),
-        "r6" => bundled_png!("r6.png"),
-        "fc" => bundled_png!("fc.png"),
-        "cod" => bundled_png!("cod.png"),
-        "pubg" => bundled_png!("pubg.png"),
-        "roblox" => bundled_png!("roblox.png"),
-        "osu" => bundled_png!("osu.png"),
-        "hl2" => bundled_png!("hl2.png"),
-        "l4d2" => bundled_png!("l4d2.png"),
-        "terraria" => bundled_png!("terraria.png"),
-        "stardew" => bundled_png!("stardew.png"),
-        "hades" => bundled_png!("hades.png"),
-        "bg3" => bundled_png!("bg3.png"),
-        _ => return None,
-    };
-    Some(bytes.to_vec())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundles_official_store_art() {
-        let png = official_icon_png("VALORANT", "VALORANT-Win64-Shipping.exe").expect("valorant");
-        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
-        let cs2 = official_icon_png("Counter-Strike 2", "cs2.exe").expect("cs2");
-        assert!(cs2.starts_with(&[0x89, b'P', b'N', b'G']));
-        assert!(official_icon_png("Notepad", "notepad.exe").is_none());
-    }
+pub fn official_icon_png(_name: &str, _process: &str) -> Option<Vec<u8>> {
+    None
 }

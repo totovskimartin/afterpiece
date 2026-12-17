@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 
-const MAX_SECONDS: u32 = 60;
+const MAX_SECONDS: u32 = 120;
 
 #[derive(Clone)]
 pub struct AudioBuffer {
@@ -38,6 +38,69 @@ impl AudioBuffer {
         let skip = self.samples.len().saturating_sub(want);
         self.samples.iter().skip(skip).copied().collect()
     }
+}
+
+/// Mix the tail of the system buffer with an optional microphone into 48 kHz stereo.
+pub fn mix_clip(system: &AudioBuffer, mic: Option<&AudioBuffer>, seconds: u32) -> Vec<i16> {
+    let system_pcm = resample(
+        &system.snapshot_last(seconds),
+        system.sample_rate,
+        system.channels,
+        48_000,
+        2,
+    );
+    let Some(mic) = mic else {
+        return system_pcm;
+    };
+    let mic_pcm = resample(
+        &mic.snapshot_last(seconds),
+        mic.sample_rate,
+        mic.channels,
+        48_000,
+        2,
+    );
+    if system_pcm.is_empty() {
+        return mic_pcm;
+    }
+    if mic_pcm.is_empty() {
+        return system_pcm;
+    }
+    let mut mixed = system_pcm;
+    let start = mixed.len().saturating_sub(mic_pcm.len());
+    for (index, sample) in mic_pcm.iter().copied().enumerate() {
+        let at = start + index;
+        if at >= mixed.len() {
+            mixed.push(sample);
+            continue;
+        }
+        let sum = mixed[at] as i32 + sample as i32;
+        mixed[at] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+    mixed
+}
+
+pub fn resample(pcm: &[i16], from_rate: u32, from_channels: u16, to_rate: u32, to_channels: u16) -> Vec<i16> {
+    let from_channels = from_channels.max(1) as usize;
+    let to_channels = to_channels.max(1) as usize;
+    if pcm.is_empty() || from_rate == 0 || to_rate == 0 {
+        return Vec::new();
+    }
+    let frames_in = pcm.len() / from_channels;
+    if frames_in == 0 {
+        return Vec::new();
+    }
+    let frames_out = ((frames_in as u64 * to_rate as u64) / from_rate as u64).max(1) as usize;
+    let mut out = Vec::with_capacity(frames_out * to_channels);
+    for frame in 0..frames_out {
+        let src = ((frame as u64 * from_rate as u64) / to_rate as u64) as usize;
+        let src = src.min(frames_in - 1);
+        let base = src * from_channels;
+        for channel in 0..to_channels {
+            let from = if from_channels == 1 { base } else { base + channel.min(from_channels - 1) };
+            out.push(pcm.get(from).copied().unwrap_or(0));
+        }
+    }
+    out
 }
 
 pub fn start_microphone(buffer: Arc<Mutex<AudioBuffer>>) -> Result<Stream, String> {

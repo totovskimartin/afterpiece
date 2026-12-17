@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::frame::EncodedFrame;
 
-const MAX_SECONDS: u64 = 60;
+const MAX_SECONDS: u64 = 120;
 
 #[derive(Clone, Default)]
 pub struct ReplayBuffer {
@@ -11,9 +11,11 @@ pub struct ReplayBuffer {
 }
 
 impl ReplayBuffer {
-    pub fn push(&mut self, frame: EncodedFrame) {
-        self.frames.push_back(Arc::new(frame));
+    pub fn push(&mut self, frame: EncodedFrame) -> Arc<EncodedFrame> {
+        let frame = Arc::new(frame);
+        self.frames.push_back(Arc::clone(&frame));
         self.trim();
+        frame
     }
 
     pub fn trim(&mut self) {
@@ -59,11 +61,30 @@ impl ReplayBuffer {
         };
         let window_ms = seconds.max(1) as u64 * 1000;
         let cutoff = last.pts_ms.saturating_sub(window_ms);
-        self.frames
+        let mut frames: Vec<_> = self
+            .frames
             .iter()
             .filter(|frame| frame.pts_ms >= cutoff)
             .cloned()
-            .collect()
+            .collect();
+        // An H.264 clip has to start on a keyframe, so include the one just
+        // before the window when the cutoff lands mid-GOP.
+        if frames.first().is_some_and(|frame| !frame.h264.is_empty() && !frame.keyframe) {
+            let start = frames[0].pts_ms;
+            if let Some(key_at) = self.frames.iter().rposition(|frame| {
+                frame.pts_ms < start && frame.keyframe && !frame.h264.is_empty()
+            }) {
+                let lead: Vec<_> = self
+                    .frames
+                    .iter()
+                    .skip(key_at)
+                    .take_while(|frame| frame.pts_ms < start)
+                    .cloned()
+                    .collect();
+                frames.splice(0..0, lead);
+            }
+        }
+        frames
     }
 }
 
@@ -75,6 +96,8 @@ mod tests {
     fn frame(pts_ms: u64) -> EncodedFrame {
         EncodedFrame {
             jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            h264: Vec::new(),
+            keyframe: false,
             pts_ms,
             width: 16,
             height: 16,
@@ -82,13 +105,13 @@ mod tests {
     }
 
     #[test]
-    fn trims_to_sixty_seconds() {
+    fn trims_to_two_minutes() {
         let mut buf = ReplayBuffer::default();
-        for i in 0..90 {
+        for i in 0..150 {
             buf.push(frame(i * 1000));
         }
-        assert!(buf.duration_secs() <= 60.5);
-        assert!(buf.len() <= 61);
+        assert!(buf.duration_secs() <= 120.5);
+        assert!(buf.len() <= 121);
     }
 
     #[test]

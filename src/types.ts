@@ -1,4 +1,8 @@
+import type { Hotkeys } from "./hotkeys";
+
 export type Quality = "low" | "medium" | "high";
+
+export type { Hotkeys };
 
 export type Settings = {
   resolution: string;
@@ -6,6 +10,9 @@ export type Settings = {
   quality: Quality | string;
   saveFolder: string;
   microphone: boolean;
+  hotkeys: Hotkeys;
+  startWithWindows: boolean;
+  closeToTray: boolean;
 };
 
 export type GameInfo = {
@@ -21,6 +28,17 @@ export type GameInfo = {
   steamAppId?: number | null;
 };
 
+export type CaptureSource = {
+  id: string;
+  kind: "desktop" | "window" | string;
+  name: string;
+  detail: string;
+  hwnd: number;
+  originX: number;
+  originY: number;
+  iconPngBase64?: string | null;
+};
+
 export type AppStatus = {
   platform: string;
   captureBackend: string;
@@ -32,11 +50,10 @@ export type AppStatus = {
   microphoneActive: boolean;
   lastError?: string | null;
   game?: GameInfo | null;
-  hotkeys: {
-    save15: string;
-    save30: string;
-    save60: string;
-  };
+  hotkeys: Hotkeys;
+  recording: boolean;
+  recordingSecs: number;
+  captureTarget?: CaptureSource | null;
 };
 
 export type Recording = {
@@ -75,6 +92,13 @@ export type PlaybackInfo = {
   sampleRate: number;
   channels: number;
   poster?: string | null;
+};
+
+export type PreviewBatch = {
+  durationSecs: number;
+  frameCount: number;
+  start: number;
+  frames: string[];
 };
 
 export type PlaybackAudio = {

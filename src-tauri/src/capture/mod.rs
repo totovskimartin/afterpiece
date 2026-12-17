@@ -1,11 +1,23 @@
+#[cfg(windows)]
+pub mod aac;
 pub mod audio;
 pub mod avi;
 pub mod buffer;
 pub mod encoder;
 pub mod engine;
 pub mod frame;
+#[cfg(windows)]
+pub mod h264;
+#[cfg(windows)]
+mod watermark;
+pub mod mp4;
 pub mod source;
 pub mod stub;
+pub mod thumb;
+#[cfg(windows)]
+pub mod trim;
+#[cfg(windows)]
+pub mod wasapi;
 
 #[cfg(windows)]
 pub mod dxgi;

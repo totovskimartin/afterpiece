@@ -1,19 +1,19 @@
 [package]
-name = "game-capture"
+name = "afterpiece"
 version = "0.1.0"
 description = "Windows game capture with a rolling replay buffer"
-authors = ["Game Capture"]
+authors = ["Afterpiece"]
 edition = "2021"
 
 [lib]
-name = "game_capture_lib"
+name = "afterpiece_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
@@ -24,9 +24,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 cpal = "0.15"
 dirs = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+trash = "5"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -39,6 +41,14 @@ windows = { version = "0.58", features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_GdiPlus",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Foundation_Numerics",
+  "Win32_UI_HiDpi",
+  "Win32_Media_Audio",
+  "Win32_Media_MediaFoundation",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Diagnostics_ToolHelp",
@@ -46,6 +56,7 @@ windows = { version = "0.58", features = [
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
   "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

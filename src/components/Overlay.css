@@ -1,0 +1,75 @@
+html.is-overlay,
+html.is-overlay body,
+html.is-overlay #root {
+  background: transparent !important;
+  height: 100%;
+  overflow: hidden;
+}
+
+.game-notice {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 16px;
+  background: rgba(12, 16, 12, 0.94);
+  border: 1px solid rgba(184, 255, 59, 0.55);
+  border-radius: 14px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color: #e8edf4;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  animation: game-notice 3.2s ease forwards;
+}
+
+.game-notice-mark {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 50%;
+  background: #b8ff3b;
+  box-shadow: 0 0 10px #b8ff3b;
+}
+
+.game-notice-copy {
+  min-width: 0;
+}
+
+.game-notice strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.game-notice em {
+  display: block;
+  margin-top: 2px;
+  color: #b7c0ce;
+  font-style: normal;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@keyframes game-notice {
+  0% {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  10% {
+    opacity: 1;
+    transform: none;
+  }
+  78% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .game-notice {
+    animation: none;
+  }
+}

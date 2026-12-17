@@ -3,6 +3,7 @@ import {
   getSettings,
   getStatus,
   listenClipSaved,
+  deleteRecordings,
   listRecordings,
   openSaveFolder,
   pickSaveFolder,
@@ -14,6 +15,7 @@ import { ClipPlayer } from "./components/ClipPlayer";
 import { RecordingsView } from "./components/RecordingsView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
+import { defaultHotkeys, eventToAccelerator, formatClipLength, sameHotkey } from "./hotkeys";
 import type { AppStatus, Recording, Settings, Tab } from "./types";
 import "./App.css";
 
@@ -22,11 +24,14 @@ const fallbackStatus = (): AppStatus => ({
   captureBackend: "synthetic",
   wgcAvailable: false,
   bufferSeconds: 0,
-  bufferMaxSeconds: 60,
+  bufferMaxSeconds: 120,
   fpsActual: 0,
   capturing: false,
   microphoneActive: false,
-  hotkeys: { save15: "F8", save30: "F9", save60: "F10" },
+  hotkeys: defaultHotkeys(),
+  recording: false,
+  recordingSecs: 0,
+  captureTarget: null,
 });
 
 const fallbackSettings = (): Settings => ({
@@ -35,6 +40,9 @@ const fallbackSettings = (): Settings => ({
   quality: "medium",
   saveFolder: "",
   microphone: false,
+  hotkeys: defaultHotkeys(),
+  startWithWindows: true,
+  closeToTray: true,
 });
 
 type Toast = {
@@ -43,11 +51,10 @@ type Toast = {
 };
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("capture");
+  const [tab, setTab] = useState<Tab>("recordings");
   const [status, setStatus] = useState<AppStatus>(fallbackStatus);
   const [settings, setSettings] = useState<Settings>(fallbackSettings);
   const [recordings, setRecordings] = useState<Recording[]>([]);
-  const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<Toast | null>(null);
   const [playing, setPlaying] = useState<Recording | null>(null);
   const busyRef = useRef(false);
@@ -74,7 +81,7 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     void listenClipSaved((payload) => {
       setToast({
-        message: `Saved ${payload.recording.durationSecs}s · ${payload.recording.game}`,
+        message: `Saved ${formatClipLength(payload.recording.durationSecs)} · ${payload.recording.game}`,
         action: {
           label: "Play",
           onClick: () => {
@@ -97,14 +104,13 @@ export default function App() {
   }, [toast]);
 
   const onSave = useCallback(
-    async (seconds: 15 | 30 | 60) => {
+    async (seconds: number) => {
       if (busyRef.current) return;
       busyRef.current = true;
-      setBusy(true);
       try {
         const rec = await saveClip(seconds);
         setToast({
-          message: `Saved ${rec.durationSecs}s · ${rec.game}`,
+          message: `Saved ${formatClipLength(rec.durationSecs)} · ${rec.game}`,
           action: {
             label: "Play",
             onClick: () => {
@@ -119,7 +125,6 @@ export default function App() {
       } finally {
         window.setTimeout(() => {
           busyRef.current = false;
-          setBusy(false);
         }, 500);
       }
     },
@@ -130,33 +135,52 @@ export default function App() {
     const tauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
     if (tauri) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key === "F8") {
-        event.preventDefault();
-        void onSave(15);
-      } else if (event.key === "F9") {
-        event.preventDefault();
-        void onSave(30);
-      } else if (event.key === "F10") {
-        event.preventDefault();
-        void onSave(60);
-      }
+      const accel = eventToAccelerator(event);
+      if (!accel) return;
+      const hit = sameHotkey(accel, settings.hotkeys.save)
+        ? settings.hotkeys.seconds
+        : sameHotkey(accel, settings.hotkeys.saveAgain)
+          ? settings.hotkeys.againSeconds
+          : null;
+      if (hit === null) return;
+      event.preventDefault();
+      void onSave(hit);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onSave]);
+  }, [onSave, settings.hotkeys]);
 
   const onSettings = async (next: Settings) => {
+    const previous = settings;
     setSettings(next);
     try {
-      setSettings(await saveSettings(next));
+      const saved = await saveSettings(next);
+      setSettings(saved);
+      setStatus((current) => ({ ...current, hotkeys: saved.hotkeys }));
+      if (saved.saveFolder !== previous.saveFolder) await refreshRecordings();
     } catch (err) {
+      setSettings(previous);
       setToast({ message: err instanceof Error ? err.message : String(err) });
     }
   };
 
+  const onDelete = async (paths: string[]) => {
+    try {
+      const count = await deleteRecordings(paths);
+      if (playing && paths.includes(playing.path)) setPlaying(null);
+      setToast({
+        message: count === 1 ? "Moved 1 clip to the Recycle Bin" : `Moved ${count} clips to the Recycle Bin`,
+      });
+    } catch (err) {
+      setToast({ message: err instanceof Error ? err.message : String(err) });
+      throw err;
+    } finally {
+      await refreshRecordings();
+    }
+  };
+
   const onBrowse = async () => {
-    const folder = await pickSaveFolder();
+    const folder = await pickSaveFolder(settings.saveFolder);
     if (folder) await onSettings({ ...settings, saveFolder: folder });
   };
 
@@ -169,19 +193,18 @@ export default function App() {
 
   return (
     <div className="shell">
-      <Sidebar tab={tab} onTab={setTab} clipCount={recordings.length} />
+      <Sidebar
+        tab={tab}
+        onTab={setTab}
+        clipCount={recordings.length}
+      />
       <main>
         {tab === "capture" ? (
           <CaptureView
             status={status}
             settings={settings}
-            busy={busy}
-            latest={recordings[0] ?? null}
-            onSave={onSave}
-            onOpenLatest={() => {
-              if (recordings[0]) setPlaying(recordings[0]);
-              else setTab("recordings");
-            }}
+            onStatus={setStatus}
+            onError={(message) => setToast({ message })}
           />
         ) : null}
         {tab === "recordings" ? (
@@ -189,15 +212,35 @@ export default function App() {
             recordings={recordings}
             onPlay={setPlaying}
             onOpenFolder={() => void onOpenFolder()}
+            onDelete={onDelete}
+            hotkeys={settings.hotkeys}
           />
         ) : null}
         {tab === "settings" ? (
-          <SettingsView settings={settings} onChange={(s) => void onSettings(s)} onBrowse={() => void onBrowse()} />
+          <SettingsView
+            settings={settings}
+            clipCount={recordings.length}
+            onChange={(s) => void onSettings(s)}
+            onBrowse={() => void onBrowse()}
+            onOpen={() => void onOpenFolder()}
+          />
         ) : null}
       </main>
-      {playing ? <ClipPlayer clip={playing} onClose={() => setPlaying(null)} /> : null}
+      {playing ? (
+        <ClipPlayer
+          clip={playing}
+          onClose={() => setPlaying(null)}
+          onTrimmed={(clip) => {
+            setPlaying(null);
+            setTab("recordings");
+            void refreshRecordings();
+            setToast({ message: `Saved ${formatClipLength(clip.durationSecs)} · ${clip.game}` });
+          }}
+        />
+      ) : null}
       {toast ? (
         <div className="toast" role="status">
+          <span className="toast-mark" aria-hidden="true" />
           <span>{toast.message}</span>
           {toast.action ? (
             <button type="button" className="toast-action" onClick={toast.action.onClick}>

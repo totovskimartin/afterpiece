@@ -1,66 +1,124 @@
 mod capture;
 mod commands;
 mod detect;
+mod hotkeys;
 mod icon;
 mod models;
+#[cfg(windows)]
+mod overlay;
 mod playback;
 mod recordings;
+#[cfg(desktop)]
+mod session;
 mod settings;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use capture::engine::{self, Engine};
+use tauri::Manager;
 use commands::{
-    close_playback, get_settings, get_status, list_recordings, open_path, open_playback,
-    open_save_folder, playback_audio, playback_frames, save_clip, save_settings,
+    close_playback, delete_recordings, desktop_preview, get_settings, get_status, list_capture_sources,
+    list_recordings, open_path,
+    clip_frames, open_playback, open_save_folder, playback_audio, playback_frames, preview_frames, save_clip, show_in_folder,
+    trim_clip,
+    save_settings,
+    select_capture_source, start_recording, stop_recording,
 };
+use models::Hotkeys;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let loaded = settings::load();
+    let mut loaded = settings::load();
+    let normalized = hotkeys::canonicalize(&loaded.hotkeys).unwrap_or_default();
+    if normalized != loaded.hotkeys {
+        loaded.hotkeys = normalized;
+        let _ = settings::save(&loaded);
+    } else {
+        loaded.hotkeys = normalized;
+    }
     let _ = settings::ensure_save_folder(std::path::Path::new(&loaded.save_folder));
     let engine = Engine::new(loaded);
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_dialog::init());
+
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--tray"]),
+        ));
+    }
+
+    builder
         .manage(Arc::clone(&engine))
         .invoke_handler(tauri::generate_handler![
             get_status,
             get_settings,
             save_settings,
             list_recordings,
+            delete_recordings,
+            desktop_preview, list_capture_sources,
+            select_capture_source,
+            start_recording,
+            stop_recording,
             save_clip,
+            clip_frames,
+            trim_clip,
             open_path,
+            show_in_folder,
             open_save_folder,
             open_playback,
             playback_frames,
             playback_audio,
+            preview_frames,
             close_playback,
         ])
         .setup(move |app| {
+            #[cfg(desktop)]
+            session::install(app, Arc::clone(&engine))?;
+            #[cfg(windows)]
+            overlay::install(app)?;
             engine::spawn(app.handle().clone(), Arc::clone(&engine));
 
             #[cfg(desktop)]
             {
-                use tauri_plugin_global_shortcut::{Builder, Code, Modifiers, ShortcutState};
+                use tauri_plugin_global_shortcut::{Builder, ShortcutState};
 
                 let handle = app.handle().clone();
                 let engine_hotkeys = Arc::clone(&engine);
+                let hotkey_held = Arc::new(AtomicBool::new(false));
+                let current = engine_hotkeys.snapshot_settings().hotkeys;
+                let mut builder = Builder::new().with_shortcuts([current.save.as_str(), current.save_again.as_str()]);
+                if builder.is_err() {
+                    builder = Builder::new().with_shortcuts([current.save.as_str()]);
+                }
+                if builder.is_err() {
+                    let mut fallback = engine_hotkeys.snapshot_settings();
+                    fallback.hotkeys = Hotkeys::default();
+                    let _ = engine_hotkeys.update_settings(fallback);
+                    builder = Builder::new().with_shortcuts(["F8"]);
+                }
                 app.handle().plugin(
-                    Builder::new()
-                        .with_shortcuts(["F8", "F9", "F10"])?
+                    builder?
                         .with_handler(move |_, shortcut, event| {
+                            if event.state == ShortcutState::Released {
+                                hotkey_held.store(false, Ordering::SeqCst);
+                                return;
+                            }
                             if event.state != ShortcutState::Pressed {
                                 return;
                             }
-                            let seconds = if shortcut.matches(Modifiers::empty(), Code::F8) {
-                                15
-                            } else if shortcut.matches(Modifiers::empty(), Code::F9) {
-                                30
-                            } else if shortcut.matches(Modifiers::empty(), Code::F10) {
-                                60
-                            } else {
+                            let Some(seconds) = hotkeys::seconds_for(
+                                shortcut,
+                                &engine_hotkeys.snapshot_settings().hotkeys,
+                            ) else {
+                                return;
+                            };
+                            // Windows repeats the hotkey while it is held. One hold saves one clip.
+                            if hotkey_held.swap(true, Ordering::SeqCst) {
                                 return;
                             };
                             let app = handle.clone();
@@ -73,6 +131,17 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Game Capture");
+        .build(tauri::generate_context!())
+        .expect("error while building Afterpiece")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                let close_to_tray = app
+                    .try_state::<Arc<Engine>>()
+                    .map(|engine| engine.snapshot_settings().close_to_tray)
+                    .unwrap_or(true);
+                if code.is_none() && close_to_tray {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

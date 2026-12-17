@@ -18,6 +18,38 @@ pub fn detect_foreground_game() -> Option<GameInfo> {
     }
 }
 
+pub fn list_capture_sources() -> Vec<crate::models::CaptureSource> {
+    #[cfg(windows)]
+    {
+        return windows_detect::capture_sources();
+    }
+    #[cfg(not(windows))]
+    {
+        vec![crate::models::CaptureSource {
+            id: "desktop:0,0".into(),
+            kind: "desktop".into(),
+            name: "Desktop".into(),
+            detail: "Primary".into(),
+            hwnd: 0,
+            origin_x: 0,
+            origin_y: 0,
+            icon_png_base64: None,
+        }]
+    }
+}
+
+pub fn desktop_preview_jpeg(origin_x: i32, origin_y: i32) -> Result<Vec<u8>, String> {
+    #[cfg(windows)]
+    {
+        return windows_detect::desktop_preview_jpeg(origin_x, origin_y);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (origin_x, origin_y);
+        Err("Desktop preview is only available on Windows".into())
+    }
+}
+
 pub fn wgc_available() -> bool {
     #[cfg(windows)]
     {
@@ -29,6 +61,7 @@ pub fn wgc_available() -> bool {
     }
 }
 
+#[cfg(not(windows))]
 pub fn synthetic_game() -> GameInfo {
     decorate(GameInfo {
         name: "Counter-Strike 2".into(),

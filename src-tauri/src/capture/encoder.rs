@@ -36,14 +36,35 @@ pub fn encode_frame(
         .context("jpeg encode")?;
     Ok(EncodedFrame {
         jpeg,
+        h264: Vec::new(),
+        keyframe: false,
         pts_ms,
         width: tw,
         height: th,
     })
 }
 
+pub fn thumbnail_bgra(bgra: &[u8], width: u32, height: u32, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
+    let pixels = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || bgra.len() < pixels.saturating_mul(4) {
+        anyhow::bail!("frame is empty");
+    }
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    for px in bgra[..pixels * 4].chunks_exact(4) {
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
+    }
+    let img = RgbImage::from_raw(width, height, rgb).context("rgb frame")?;
+    encode_thumbnail(&image::DynamicImage::ImageRgb8(img), out_w, out_h)
+}
+
 pub fn thumbnail_jpeg(source_jpeg: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let img = image::load_from_memory(source_jpeg).context("decode jpeg for thumbnail")?;
+    encode_thumbnail(&img, width, height)
+}
+
+fn encode_thumbnail(img: &image::DynamicImage, width: u32, height: u32) -> Result<Vec<u8>> {
     let thumb = img.resize_to_fill(width.max(2), height.max(2), imageops::FilterType::Triangle);
     let rgb = thumb.to_rgb8();
     let mut out = Vec::new();

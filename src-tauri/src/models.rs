@@ -8,6 +8,16 @@ pub struct Settings {
     pub quality: String,
     pub save_folder: String,
     pub microphone: bool,
+    #[serde(default)]
+    pub hotkeys: Hotkeys,
+    #[serde(default = "default_true")]
+    pub start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Settings {
@@ -16,6 +26,16 @@ impl Settings {
             "low" => 52,
             "high" => 90,
             _ => 75,
+        }
+    }
+
+    /// Target bitrate for the hardware encoder. Inter-frame 1080p60 stays
+    /// smooth at these rates without holding a huge replay buffer.
+    pub fn video_bitrate(&self) -> u32 {
+        match self.quality.as_str() {
+            "low" => 8_000_000,
+            "high" => 20_000_000,
+            _ => 12_000_000,
         }
     }
 
@@ -62,22 +82,108 @@ pub struct GameInfo {
     pub steam_app_id: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "HotkeysFile", into = "HotkeysFile")]
 pub struct Hotkeys {
-    pub save15: String,
-    pub save30: String,
-    pub save60: String,
+    pub save: String,
+    pub seconds: u32,
+    pub save_again: String,
+    pub again_seconds: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HotkeysFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save15: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save30: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save60: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    save_again: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    again_seconds: Option<u32>,
+}
+
+pub fn clip_seconds(seconds: u32) -> u32 {
+    match seconds {
+        30 => 30,
+        60 => 60,
+        120 => 120,
+        _ => 15,
+    }
+}
+
+impl From<HotkeysFile> for Hotkeys {
+    fn from(file: HotkeysFile) -> Self {
+        let save = file
+            .save
+            .filter(|value| !value.trim().is_empty())
+            .or(file.save15.filter(|value| !value.trim().is_empty()))
+            .unwrap_or_else(|| "F8".into());
+        let seconds = clip_seconds(file.seconds.unwrap_or(15));
+        let again_seconds = clip_seconds(file.again_seconds.unwrap_or(if seconds == 15 { 60 } else { 15 }));
+        let save_again = file
+            .save_again
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                if save.eq_ignore_ascii_case("alt+KeyD") {
+                    "alt+KeyA".into()
+                } else {
+                    "alt+KeyD".into()
+                }
+            });
+        Self {
+            save,
+            seconds,
+            save_again,
+            again_seconds,
+        }
+    }
+}
+
+impl From<Hotkeys> for HotkeysFile {
+    fn from(hotkeys: Hotkeys) -> Self {
+        Self {
+            save: Some(hotkeys.save),
+            seconds: Some(clip_seconds(hotkeys.seconds)),
+            save15: None,
+            save30: None,
+            save60: None,
+            save_again: Some(hotkeys.save_again),
+            again_seconds: Some(clip_seconds(hotkeys.again_seconds)),
+        }
+    }
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
         Self {
-            save15: "F8".into(),
-            save30: "F9".into(),
-            save60: "F10".into(),
+            save: "F8".into(),
+            seconds: 15,
+            save_again: "alt+KeyD".into(),
+            again_seconds: 60,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSource {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub detail: String,
+    pub hwnd: u64,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    #[serde(default)]
+    pub icon_png_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +200,12 @@ pub struct AppStatus {
     pub last_error: Option<String>,
     pub game: Option<GameInfo>,
     pub hotkeys: Hotkeys,
+    #[serde(default)]
+    pub recording: bool,
+    #[serde(default)]
+    pub recording_secs: u32,
+    #[serde(default)]
+    pub capture_target: Option<CaptureSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +228,9 @@ pub struct Recording {
     pub thumbnail_path: Option<String>,
     #[serde(default)]
     pub thumbnail_jpeg_base64: Option<String>,
+    /// `Some(0)` means the sibling `.jpg` is the clip's first frame.
+    #[serde(default)]
+    pub thumbnail_frame: Option<u32>,
     #[serde(default)]
     pub steam_app_id: Option<u32>,
 }

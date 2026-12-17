@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::detect;
 use crate::icon::{color_hex, identicon_png, jpeg_to_base64, official_icon_png, png_to_base64};
-use crate::models::{AppStatus, ClipSaved, GameInfo, Hotkeys, Recording, Settings};
+use crate::models::{AppStatus, CaptureSource, ClipSaved, GameInfo, Recording, Settings};
 use crate::recordings;
 use crate::settings::{self, sanitize_filename};
 
@@ -18,17 +18,27 @@ use super::audio::{self, AudioBuffer};
 use super::avi::{self, AudioTrack};
 use super::buffer::ReplayBuffer;
 use super::encoder;
+use super::frame::EncodedFrame;
 use super::source::{self, FrameSource};
+
+const MAX_RECORD_FRAMES: usize = 60 * 60 * 30;
+const MAX_RECORD_BYTES: usize = 1_600_000_000;
+const MAX_RECORD_SECS: u32 = 30 * 60;
 
 pub struct Engine {
     pub buffer: Mutex<ReplayBuffer>,
     pub audio: Arc<Mutex<AudioBuffer>>,
+    pub system_audio: Arc<Mutex<AudioBuffer>>,
     pub settings: Mutex<Settings>,
     pub status: Mutex<AppStatus>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     mic_wanted: AtomicBool,
     mic_running: AtomicBool,
     saving: AtomicBool,
+    recording: AtomicBool,
+    target: Mutex<Option<CaptureSource>>,
+    session: Mutex<Vec<Arc<EncodedFrame>>>,
+    session_started: Mutex<Option<Instant>>,
 }
 
 struct SaveGuard<'a>(&'a AtomicBool);
@@ -57,28 +67,44 @@ impl Engine {
             },
             wgc_available: detect::wgc_available(),
             buffer_seconds: 0.0,
-            buffer_max_seconds: 60.0,
+            buffer_max_seconds: 120.0,
             fps_actual: 0.0,
             capturing: false,
             microphone_active: false,
             last_error: None,
             game: None,
-            hotkeys: Hotkeys::default(),
+            hotkeys: settings.hotkeys.clone(),
+            recording: false,
+            recording_secs: 0,
+            capture_target: None,
         };
         Arc::new(Self {
             buffer: Mutex::new(ReplayBuffer::default()),
             audio: Arc::new(Mutex::new(AudioBuffer::new(44100, 1))),
+            system_audio: Arc::new(Mutex::new(AudioBuffer::new(48_000, 2))),
             settings: Mutex::new(settings),
             status: Mutex::new(status),
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
             mic_wanted: AtomicBool::new(false),
             mic_running: AtomicBool::new(false),
             saving: AtomicBool::new(false),
+            recording: AtomicBool::new(false),
+            target: Mutex::new(None),
+            session: Mutex::new(Vec::new()),
+            session_started: Mutex::new(None),
         })
     }
 
     pub fn snapshot_status(&self) -> AppStatus {
-        self.status.lock().map(|s| s.clone()).unwrap_or_else(|e| e.into_inner().clone())
+        let mut status = self
+            .status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|e| e.into_inner().clone());
+        if status.recording {
+            status.recording_secs = self.recording_secs();
+        }
+        status
     }
 
     pub fn snapshot_settings(&self) -> Settings {
@@ -93,6 +119,9 @@ impl Engine {
         {
             let mut cur = self.settings.lock().expect("settings");
             *cur = next.clone();
+        }
+        if let Ok(mut st) = self.status.lock() {
+            st.hotkeys = next.hotkeys.clone();
         }
         self.sync_microphone();
         Ok(next)
@@ -152,9 +181,9 @@ impl Engine {
         let seconds = match seconds {
             30 => 30,
             60 => 60,
+            120 => 120,
             _ => 15,
         };
-        let settings = self.snapshot_settings();
         let frames = {
             let buf = self.buffer.lock().expect("buffer");
             buf.snapshot_last(seconds)
@@ -162,25 +191,142 @@ impl Engine {
         if frames.is_empty() {
             bail!("Replay buffer is empty");
         }
-        let actual_ms = frames.last().unwrap().pts_ms.saturating_sub(frames.first().unwrap().pts_ms);
-        let actual_secs = ((actual_ms + 500) / 1000).max(1) as u32;
-        let audio_track = if settings.microphone {
-            let audio = self.audio.lock().expect("audio");
-            let pcm = audio.snapshot_last(seconds);
-            if pcm.is_empty() {
-                None
-            } else {
-                Some(AudioTrack {
-                    sample_rate: audio.sample_rate,
-                    channels: audio.channels,
-                    pcm_i16: pcm,
-                })
+        let _ = via;
+        self.persist(&frames, self.recording.load(Ordering::SeqCst))
+    }
+
+    pub fn snapshot_target(&self) -> Option<CaptureSource> {
+        self.target
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn set_capture_target(&self, source: CaptureSource) -> Result<()> {
+        if source.kind != "desktop" && source.kind != "window" {
+            bail!("Choose a desktop or a window");
+        }
+        if source.kind == "window" && source.hwnd == 0 {
+            bail!("That window is no longer available");
+        }
+        if self.recording.load(Ordering::SeqCst) {
+            bail!("Stop the recording before switching sources");
+        }
+        if let Ok(mut target) = self.target.lock() {
+            *target = Some(source.clone());
+        }
+        if let Ok(mut status) = self.status.lock() {
+            status.capture_target = Some(source);
+        }
+        Ok(())
+    }
+
+    pub fn start_recording(&self) -> Result<()> {
+        if self.snapshot_target().is_none() {
+            bail!("Choose a desktop or a window");
+        }
+        if self.recording.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        {
+            let mut session = self.session.lock().expect("session");
+            session.clear();
+            self.recording.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut started) = self.session_started.lock() {
+            *started = Some(Instant::now());
+        }
+        self.publish_recording();
+        Ok(())
+    }
+
+    pub fn stop_recording(&self) -> Result<Recording> {
+        if self.saving.swap(true, Ordering::SeqCst) {
+            bail!("Already saving a clip");
+        }
+        let _guard = SaveGuard(&self.saving);
+        let frames = {
+            let mut session = self.session.lock().expect("session");
+            self.recording.store(false, Ordering::SeqCst);
+            std::mem::take(&mut *session)
+        };
+        if let Ok(mut started) = self.session_started.lock() {
+            *started = None;
+        }
+        if frames.is_empty() {
+            self.publish_recording();
+            bail!("Nothing was captured yet");
+        }
+        match self.persist(&frames, true) {
+            Ok(recording) => {
+                self.publish_recording();
+                Ok(recording)
             }
-        } else {
+            Err(err) => {
+                if let Ok(mut session) = self.session.lock() {
+                    if session.is_empty() {
+                        *session = frames;
+                        self.recording.store(true, Ordering::SeqCst);
+                    }
+                }
+                if self.recording.load(Ordering::SeqCst) {
+                    if let Ok(mut started) = self.session_started.lock() {
+                        if started.is_none() {
+                            *started = Some(Instant::now());
+                        }
+                    }
+                }
+                self.publish_recording();
+                Err(err)
+            }
+        }
+    }
+
+    fn recording_secs(&self) -> u32 {
+        self.session_started
+            .lock()
+            .ok()
+            .and_then(|started| *started)
+            .map(|start| start.elapsed().as_secs() as u32)
+            .unwrap_or(0)
+    }
+
+    fn publish_recording(&self) {
+        let recording = self.recording.load(Ordering::SeqCst);
+        let secs = if recording { self.recording_secs() } else { 0 };
+        let target = self.snapshot_target();
+        if let Ok(mut status) = self.status.lock() {
+            status.recording = recording;
+            status.recording_secs = secs;
+            status.capture_target = target;
+        }
+    }
+
+    fn persist(&self, frames: &[Arc<EncodedFrame>], prefer_target: bool) -> Result<Recording> {
+        let settings = self.snapshot_settings();
+        let actual_ms = frames
+            .last()
+            .unwrap()
+            .pts_ms
+            .saturating_sub(frames.first().unwrap().pts_ms);
+        let actual_secs = ((actual_ms + 500) / 1000).max(1) as u32;
+        let mic_on = settings.microphone;
+        let mixed = {
+            let system = self.system_audio.lock().expect("system audio");
+            let mic = self.audio.lock().expect("audio");
+            audio::mix_clip(&system, mic_on.then_some(&mic), actual_secs)
+        };
+        let audio_track = if mixed.is_empty() {
             None
+        } else {
+            Some(AudioTrack {
+                sample_rate: 48_000,
+                channels: 2,
+                pcm_i16: mixed,
+            })
         };
 
-        let game = self.snapshot_status().game;
+        let game = self.clip_subject(prefer_target);
         let game_name = game
             .as_ref()
             .map(|g| g.name.clone())
@@ -210,26 +356,60 @@ impl Engine {
             sanitize_filename(&game_name),
             actual_secs
         );
-        let path = folder.join(format!("{stem}.avi"));
-        let fps = settings.fps_clamped();
-        let bytes = avi::write_mjpeg_avi(&path, &frames, fps, audio_track.as_ref())?;
+        let h264 = frames.iter().any(|frame| !frame.h264.is_empty());
+        let fps = if actual_ms > 0 {
+            ((frames.len() as u64 * 1000) / actual_ms.max(1)).clamp(1, 240) as u32
+        } else {
+            settings.fps_clamped()
+        };
+        let path = folder.join(format!(
+            "{stem}.{}",
+            if h264 { "mp4" } else { "avi" }
+        ));
+        let aac = if h264 {
+            #[cfg(windows)]
+            {
+                audio_track.as_ref().and_then(|track| match super::aac::encode(&track.pcm_i16, track.sample_rate, track.channels) {
+                    Ok(packets) if !packets.is_empty() => Some(super::mp4::AacTrack {
+                        sample_rate: track.sample_rate,
+                        channels: track.channels,
+                        packets,
+                    }),
+                    Ok(_) => None,
+                    Err(err) => {
+                        eprintln!("aac unavailable: {err:#}");
+                        None
+                    }
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        } else {
+            None
+        };
+        let bytes = if h264 {
+            super::mp4::write_h264_mp4(&path, frames, aac.as_ref())?
+        } else {
+            avi::write_mjpeg_avi(&path, frames, settings.fps_clamped(), audio_track.as_ref())?
+        };
         let width = frames[0].width;
         let height = frames[0].height;
-        let still = &frames[frames.len() / 2];
-        let (thumbnail_path, thumbnail_jpeg_base64) =
-            match encoder::thumbnail_jpeg(&still.jpeg, 480, 270) {
-                Ok(jpeg) => {
-                    let thumb_path = folder.join(format!("{stem}.jpg"));
+        let still = super::thumb::first_frame_thumbnail(&path).ok().or_else(|| {
+            frames.iter().find(|frame| !frame.jpeg.is_empty()).and_then(|frame| {
+                encoder::thumbnail_jpeg(&frame.jpeg, super::thumb::THUMB_W, super::thumb::THUMB_H).ok()
+            })
+        });
+        let (thumbnail_path, thumbnail_jpeg_base64) = match still {
+                Some(jpeg) => {
                     let encoded = jpeg_to_base64(&jpeg);
-                    match std::fs::write(&thumb_path, &jpeg) {
-                        Ok(()) => (
-                            Some(thumb_path.to_string_lossy().into_owned()),
-                            Some(encoded),
-                        ),
+                    match recordings::store_thumbnail(&path, &jpeg) {
+                        Ok(thumb_path) => (Some(thumb_path.to_string_lossy().into_owned()), Some(encoded)),
                         Err(_) => (None, Some(encoded)),
                     }
                 }
-                Err(_) => (None, None),
+                None => (None, None),
             };
         let recording = Recording {
             id: stem.clone(),
@@ -241,22 +421,44 @@ impl Engine {
             resolution: format!("{width}x{height}"),
             fps,
             quality: settings.quality.clone(),
-            microphone: audio_track.is_some(),
+            microphone: mic_on,
             color,
             icon_png_base64: icon,
             bytes,
             thumbnail_path,
-            thumbnail_jpeg_base64,
+            thumbnail_jpeg_base64: thumbnail_jpeg_base64.clone(),
+            thumbnail_frame: thumbnail_jpeg_base64.as_ref().map(|_| 0),
             steam_app_id,
         };
         recordings::write_sidecar(&recording)?;
-        let _ = via;
         Ok(recording)
+    }
+
+    fn clip_subject(&self, prefer_target: bool) -> Option<GameInfo> {
+        if prefer_target {
+            if let Some(source) = self.snapshot_target() {
+                return Some(target_to_game(&source));
+            }
+        }
+        self.snapshot_status().game
     }
 }
 
 pub fn spawn(app: AppHandle, engine: Arc<Engine>) {
     engine.sync_microphone();
+    #[cfg(windows)]
+    {
+        let buffer = Arc::clone(&engine.system_audio);
+        let stop = Arc::clone(&engine.stop);
+        thread::Builder::new()
+            .name("system-audio".into())
+            .spawn(move || {
+                if let Err(err) = super::wasapi::capture_loop(buffer, stop) {
+                    eprintln!("system audio unavailable: {err}");
+                }
+            })
+            .expect("spawn system audio");
+    }
     thread::Builder::new()
         .name("replay-buffer".into())
         .spawn(move || run_loop(app, engine))
@@ -286,22 +488,65 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>) {
         if last_detect.elapsed() >= Duration::from_millis(500) {
             last_detect = Instant::now();
             sticky = refresh_target(sticky, detect::detect_foreground_game());
+            let recording = engine.recording.load(Ordering::Relaxed);
+            let secs = if recording { engine.recording_secs() } else { 0 };
+            let target = engine.snapshot_target();
             if let Ok(mut st) = engine.status.lock() {
                 st.game = sticky.clone();
+                st.recording = recording;
+                st.recording_secs = secs;
+                st.capture_target = target;
             }
         }
 
-        match source.grab(sticky.as_ref()) {
-            Ok(Some(frame)) => {
-                let (tw, th) = settings.target_size(frame.width, frame.height);
-                let pts = start.elapsed().as_millis() as u64;
-                match encoder::encode_frame(&frame, tw, th, settings.jpeg_quality(), pts) {
+        let recording_now = engine.recording.load(Ordering::Relaxed);
+        let manual = if recording_now {
+            engine.snapshot_target().map(|source| target_to_game(&source))
+        } else {
+            None
+        };
+        let grab_target = manual.as_ref().or(sticky.as_ref());
+
+        let pts = start.elapsed().as_millis() as u64;
+        let (max_w, max_h) = settings.target_size(3840, 2160);
+        match source.grab_compressed(
+            grab_target,
+            fps,
+            settings.jpeg_quality(),
+            settings.video_bitrate(),
+            max_w,
+            max_h,
+            pts,
+        ) {
+            Ok(Some(encoded)) => {
+                match Ok::<_, anyhow::Error>(encoded) {
                     Ok(encoded) => {
-                        if let Ok(mut buf) = engine.buffer.lock() {
+                        if recording_now {
+                            if let Ok(mut session) = engine.session.lock() {
+                                let used: usize = session.iter().map(|frame| frame.h264.len().max(frame.jpeg.len())).sum();
+                                if engine.recording.load(Ordering::SeqCst)
+                                    && session.len() < MAX_RECORD_FRAMES
+                                    && used < MAX_RECORD_BYTES
+                                {
+                                    session.push(Arc::new(encoded));
+                                }
+                            }
+                            if let Ok(mut st) = engine.status.lock() {
+                                st.last_error = None;
+                                st.recording = engine.recording.load(Ordering::Relaxed);
+                                st.recording_secs = if st.recording {
+                                    engine.recording_secs()
+                                } else {
+                                    0
+                                };
+                            }
+                        } else if let Ok(mut buf) = engine.buffer.lock() {
                             buf.push(encoded);
                             if let Ok(mut st) = engine.status.lock() {
                                 st.buffer_seconds = buf.duration_secs();
                                 st.last_error = None;
+                                st.recording = false;
+                                st.recording_secs = 0;
                             }
                         }
                         fps_count += 1;
@@ -321,13 +566,33 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>) {
         }
 
         if fps_window.elapsed() >= Duration::from_secs(1) {
+            let recording = engine.recording.load(Ordering::Relaxed);
+            let (session_len, session_bytes) = engine
+                .session
+                .lock()
+                .map(|s| {
+                    let bytes = s.iter().map(|frame| frame.h264.len().max(frame.jpeg.len())).sum::<usize>();
+                    (s.len(), bytes)
+                })
+                .unwrap_or((0, 0));
+            let timed_out = recording
+                && (engine.recording_secs() >= MAX_RECORD_SECS
+                    || session_len >= MAX_RECORD_FRAMES
+                    || session_bytes >= MAX_RECORD_BYTES);
             if let Ok(mut st) = engine.status.lock() {
                 st.fps_actual = fps_count as f64 / fps_window.elapsed().as_secs_f64();
                 st.capturing = true;
                 st.wgc_available = detect::wgc_available();
+                st.recording = recording;
+                st.recording_secs = if recording { engine.recording_secs() } else { 0 };
             }
             fps_count = 0;
             fps_window = Instant::now();
+            if timed_out {
+                if let Err(err) = finish_recording(&app, &engine) {
+                    set_error(&engine, err.to_string());
+                }
+            }
             let _ = app.emit("status", engine.snapshot_status());
         }
 
@@ -369,8 +634,57 @@ pub fn emit_clip(app: &AppHandle, recording: Recording, requested: u32, via: &st
     );
 }
 
+fn target_to_game(source: &CaptureSource) -> GameInfo {
+    let desktop = source.kind == "desktop";
+    GameInfo {
+        name: source.name.clone(),
+        process: if desktop {
+            "Desktop".into()
+        } else {
+            source.detail.clone()
+        },
+        exe_path: String::new(),
+        pid: 0,
+        hwnd: if desktop { 0 } else { source.hwnd },
+        source: if desktop {
+            format!("desktop:{},{}", source.origin_x, source.origin_y)
+        } else {
+            "window".into()
+        },
+        color: color_hex(&source.name),
+        icon_png_base64: source.icon_png_base64.clone(),
+        is_game: false,
+        steam_app_id: None,
+    }
+}
+
+pub fn finish_recording(app: &AppHandle, engine: &Engine) -> Result<Recording> {
+    let rec = engine.stop_recording()?;
+    let secs = rec.duration_secs;
+    emit_clip(app, rec.clone(), secs, "record");
+    #[cfg(windows)]
+    {
+        let source = engine.snapshot_target();
+        let hwnd = source.as_ref().map(|item| item.hwnd).unwrap_or(0);
+        let x = source.as_ref().map(|item| item.origin_x).unwrap_or(0);
+        let y = source.as_ref().map(|item| item.origin_y).unwrap_or(0);
+        crate::overlay::present(hwnd, x, y, rec.duration_secs, &rec.game);
+    }
+    Ok(rec)
+}
+
 pub fn save_and_emit(app: &AppHandle, engine: &Engine, seconds: u32, via: &str) -> Result<Recording> {
     let rec = engine.save_clip(seconds, via).context("save clip")?;
     emit_clip(app, rec.clone(), seconds, via);
+    #[cfg(windows)]
+    {
+        let hwnd = engine
+            .snapshot_status()
+            .game
+            .as_ref()
+            .map(|game| game.hwnd)
+            .unwrap_or(0);
+        crate::overlay::present(hwnd, 0, 0, rec.duration_secs, &rec.game);
+    }
     Ok(rec)
 }
