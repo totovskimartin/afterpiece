@@ -24,4 +24,4 @@ npm install
 npm run tauri dev
 ```
 
-A version tag such as `v0.1.0` builds the installers and publishes them with GitHub Actions.
+A version tag such as `v0.1.0` runs the Build check first. The installers are published only after that check passes.
