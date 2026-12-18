@@ -36,13 +36,16 @@ const fallbackStatus = (): AppStatus => ({
 
 const fallbackSettings = (): Settings => ({
   resolution: "1920x1080",
-  fps: 30,
+  fps: 60,
   quality: "medium",
   saveFolder: "",
   microphone: false,
   hotkeys: defaultHotkeys(),
   startWithWindows: true,
   closeToTray: true,
+  codec: "h264",
+  audioSource: "game",
+  separateAudioTracks: false,
 });
 
 type Toast = {

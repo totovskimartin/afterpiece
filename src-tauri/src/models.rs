@@ -14,10 +14,27 @@ pub struct Settings {
     pub start_with_windows: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// "h264" (plays everywhere) or "hevc" (smaller files).
+    #[serde(default = "default_codec")]
+    pub codec: String,
+    /// "game": only the locked game's sound. "system": everything playing.
+    #[serde(default = "default_audio_source")]
+    pub audio_source: String,
+    /// Also store the game and the microphone on tracks of their own.
+    #[serde(default)]
+    pub separate_audio_tracks: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_codec() -> String {
+    "h264".into()
+}
+
+fn default_audio_source() -> String {
+    "game".into()
 }
 
 impl Settings {
@@ -29,40 +46,54 @@ impl Settings {
         }
     }
 
-    /// Target bitrate for the hardware encoder. Inter-frame 1080p60 stays
-    /// smooth at these rates without holding a huge replay buffer.
-    pub fn video_bitrate(&self) -> u32 {
+    pub fn quality_level(&self) -> u8 {
         match self.quality.as_str() {
-            "low" => 8_000_000,
-            "high" => 20_000_000,
-            _ => 12_000_000,
+            "low" => 0,
+            "high" => 2,
+            _ => 1,
         }
     }
 
-    pub fn target_size(&self, src_w: u32, src_h: u32) -> (u32, u32) {
-        let even = |n: u32| n.max(2) & !1;
+    /// Bitrate for re-encoding a trimmed 1080p clip at this quality.
+    pub fn video_bitrate(&self) -> u32 {
+        self.video_options().bitrate(1920, 1080)
+    }
+
+    /// The largest picture to record. Captures are scaled down to fit, never
+    /// up; "native" keeps the game's own size, up to 4K.
+    pub fn target_size(&self) -> (u32, u32) {
         match self.resolution.as_str() {
             "1280x720" => (1280, 720),
             "1600x900" => (1600, 900),
             "1920x1080" => (1920, 1080),
             "2560x1440" => (2560, 1440),
-            _ => {
-                let (mut w, mut h) = (src_w, src_h);
-                const MAX_W: u32 = 1920;
-                if w > MAX_W && w > 0 {
-                    h = (h as u64 * MAX_W as u64 / w as u64) as u32;
-                    w = MAX_W;
-                }
-                (even(w), even(h))
-            }
+            _ => (3840, 2160),
         }
     }
 
     pub fn fps_clamped(&self) -> u32 {
         match self.fps {
-            60 => 60,
-            _ => 30,
+            30 => 30,
+            120 => 120,
+            144 => 144,
+            _ => 60,
         }
+    }
+
+    pub fn video_options(&self) -> crate::capture::video::VideoOptions {
+        let (max_w, max_h) = self.target_size();
+        crate::capture::video::VideoOptions {
+            fps: self.fps_clamped(),
+            quality: self.quality_level(),
+            codec: crate::capture::video::Codec::from_setting(&self.codec),
+            max_w,
+            max_h,
+            jpeg_quality: self.jpeg_quality(),
+        }
+    }
+
+    pub fn game_audio_only(&self) -> bool {
+        self.audio_source != "system"
     }
 }
 

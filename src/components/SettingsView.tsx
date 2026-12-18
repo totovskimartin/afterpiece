@@ -63,7 +63,7 @@ export function SettingsView({ settings, clipCount, onChange, onBrowse, onOpen }
           <label className="field">
             <span>Resolution</span>
             <select value={settings.resolution} onChange={(e) => set({ resolution: e.target.value })}>
-              <option value="native">Native, capped at 1080p</option>
+              <option value="native">Native, up to 4K</option>
               <option value="1280x720">1280 × 720</option>
               <option value="1600x900">1600 × 900</option>
               <option value="1920x1080">1920 × 1080</option>
@@ -73,7 +73,7 @@ export function SettingsView({ settings, clipCount, onChange, onBrowse, onOpen }
           <div className="field">
             <span id="fps-label">Frame rate</span>
             <div className="segment" role="radiogroup" aria-labelledby="fps-label">
-              {[30, 60].map((fps) => (
+              {[30, 60, 120, 144].map((fps) => (
                 <button
                   key={fps}
                   type="button"
@@ -104,6 +104,54 @@ export function SettingsView({ settings, clipCount, onChange, onBrowse, onOpen }
               ))}
             </div>
           </div>
+          <div className="field">
+            <span id="codec-label">Format</span>
+            <div className="segment" role="radiogroup" aria-labelledby="codec-label">
+              {([
+                ["h264", "H.264"],
+                ["hevc", "HEVC"],
+              ] as const).map(([codec, label]) => (
+                <button
+                  key={codec}
+                  type="button"
+                  role="radio"
+                  aria-checked={(settings.codec || "h264") === codec}
+                  className={(settings.codec || "h264") === codec ? "on" : ""}
+                  onClick={() => set({ codec })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="card-note">
+            {settings.codec === "hevc"
+              ? "HEVC files are about a third smaller at the same quality. Some sites and older players need H.264."
+              : "H.264 plays everywhere. HEVC makes files about a third smaller."}{" "}
+            HDR games are converted to normal colour automatically.
+          </p>
+        </section>
+
+        <section className="card">
+          <h2>Sound</h2>
+          <SettingToggle
+            checked={(settings.audioSource || "game") !== "system"}
+            onChange={(checked) => set({ audioSource: checked ? "game" : "system" })}
+            title="Game sound only"
+            detail="Record only the game you're playing, without Discord, music or the browser."
+          />
+          <SettingToggle
+            checked={settings.microphone}
+            onChange={(checked) => set({ microphone: checked })}
+            title="Microphone"
+            detail="Mix your microphone into the game sound on saved clips."
+          />
+          <SettingToggle
+            checked={!!settings.separateAudioTracks}
+            onChange={(checked) => set({ separateAudioTracks: checked })}
+            title="Separate audio tracks"
+            detail="Also save the game and your microphone on tracks of their own, for editing."
+          />
         </section>
 
         <section className="card">
@@ -205,12 +253,6 @@ export function SettingsView({ settings, clipCount, onChange, onBrowse, onOpen }
 
         <section className="card">
           <h2>App</h2>
-          <SettingToggle
-            checked={settings.microphone}
-            onChange={(checked) => set({ microphone: checked })}
-            title="Microphone"
-            detail="Mix your microphone into the game audio on saved clips."
-          />
           <SettingToggle
             checked={settings.startWithWindows}
             onChange={(checked) => set({ startWithWindows: checked })}

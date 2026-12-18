@@ -27,6 +27,18 @@ use commands::{
 };
 use models::Hotkeys;
 
+/// Lets the clip player load files from the save folder. The config only
+/// allows the usual user folders on the system drive, so a save folder
+/// elsewhere (another drive, say) must be allowed when it is set.
+pub(crate) fn allow_clip_folder(app: &tauri::AppHandle, folder: &str) {
+    if folder.trim().is_empty() {
+        return;
+    }
+    if let Err(err) = app.asset_protocol_scope().allow_directory(folder, true) {
+        eprintln!("clip folder {folder} not allowed for playback: {err}");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut loaded = settings::load();
@@ -77,6 +89,7 @@ pub fn run() {
             close_playback,
         ])
         .setup(move |app| {
+            allow_clip_folder(app.handle(), &engine.snapshot_settings().save_folder);
             #[cfg(desktop)]
             session::install(app, Arc::clone(&engine))?;
             #[cfg(windows)]

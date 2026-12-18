@@ -117,6 +117,11 @@ fn inspect_window(hwnd: HWND) -> Option<GameInfo> {
             source = "steam".into();
         }
     }
+    // Games from any store or launcher that Windows' Game Bar recognised.
+    if !is_game && super::windows_games::is_windows_game(&stem_name) {
+        is_game = true;
+        source = "windows".into();
+    }
     // Launchers, browsers and chat apps are never the game, even when Steam
     // started them (the Steam client's own windows have Steam as parent).
     if is_excluded(&stem_name) && lookup_known(&stem_name).is_none() {
@@ -226,7 +231,8 @@ fn game_window_area(
         .is_some_and(|(_, parent_exe)| parent_exe == "steam");
     let known = lookup_known(&exe).is_some();
     let engine_class = GAME_WINDOW_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c));
-    if !(known || engine_class || parent_steam) || (is_excluded(&exe) && !known) {
+    let windows_game = super::windows_games::is_windows_game(&exe);
+    if !(known || engine_class || parent_steam || windows_game) || (is_excluded(&exe) && !known) {
         return None;
     }
     let mut rect = RECT::default();

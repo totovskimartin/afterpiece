@@ -13,6 +13,12 @@ export type Settings = {
   hotkeys: Hotkeys;
   startWithWindows: boolean;
   closeToTray: boolean;
+  /** "h264" plays everywhere; "hevc" makes smaller files. */
+  codec: "h264" | "hevc" | string;
+  /** "game": only the game's sound. "system": everything the PC plays. */
+  audioSource: "game" | "system" | string;
+  /** Also save the game and the microphone on tracks of their own. */
+  separateAudioTracks: boolean;
 };
 
 export type GameInfo = {

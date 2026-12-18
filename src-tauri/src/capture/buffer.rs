@@ -106,6 +106,7 @@ mod tests {
         EncodedFrame {
             jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
             h264: Vec::new(),
+            hevc: false,
             keyframe: false,
             pts_ms,
             width: 16,

@@ -12,12 +12,27 @@ pub struct AacTrack {
     pub sample_rate: u32,
     pub channels: u16,
     pub packets: Vec<Vec<u8>>,
+    /// Shown in editors that list tracks by name.
+    pub label: String,
 }
 
+/// The codec's parameter sets, taken from the stream: SPS and PPS for H.264,
+/// and also VPS for HEVC.
+#[derive(Default)]
+struct ParamSets {
+    hevc: bool,
+    vps: Vec<u8>,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+}
+
+/// Writes the clip. The first audio track plays by default; any further ones
+/// (the game and the microphone on their own) are alternatives a player
+/// leaves off but an editor can pick up.
 pub fn write_h264_mp4(
     path: &Path,
     frames: &[std::sync::Arc<EncodedFrame>],
-    audio: Option<&AacTrack>,
+    audio: &[AacTrack],
 ) -> Result<u64> {
     if frames.is_empty() || frames.iter().all(|frame| frame.h264.is_empty()) {
         anyhow::bail!("no encoded frames");
@@ -25,27 +40,29 @@ pub fn write_h264_mp4(
     let width = frames[0].width.max(2) & !1;
     let height = frames[0].height.max(2) & !1;
     let mut samples = Vec::with_capacity(frames.len());
-    let mut sps = Vec::new();
-    let mut pps = Vec::new();
+    let mut params = ParamSets {
+        hevc: frames.iter().any(|frame| frame.hevc),
+        ..Default::default()
+    };
     for frame in frames {
-        if frame.h264.is_empty() {
+        if frame.h264.is_empty() || frame.hevc != params.hevc {
             continue;
         }
-        let avcc = to_avcc(&frame.h264, &mut sps, &mut pps);
+        let avcc = to_length_prefixed(&frame.h264, &mut params);
         if avcc.is_empty() {
             continue;
         }
         samples.push(AvccSample {
             data: avcc,
             pts_ms: frame.pts_ms,
-            keyframe: frame.keyframe || nal_key(&frame.h264),
+            keyframe: frame.keyframe || nal_key(&frame.h264, params.hevc),
         });
     }
     if samples.is_empty() {
         anyhow::bail!("no video samples");
     }
-    if sps.is_empty() || pps.is_empty() {
-        anyhow::bail!("encoder did not provide H.264 sequence headers");
+    if params.sps.is_empty() || params.pps.is_empty() || (params.hevc && params.vps.is_empty()) {
+        anyhow::bail!("encoder did not provide sequence headers");
     }
     if !samples[0].keyframe {
         if let Some(index) = samples.iter().position(|sample| sample.keyframe) {
@@ -69,13 +86,13 @@ pub fn write_h264_mp4(
         file.write_all(&sample.data)?;
         sizes.push(sample.data.len() as u32);
     }
-    let mut audio_offsets = Vec::new();
-    let mut audio_sizes = Vec::new();
-    if let Some(track) = audio {
+    let mut audio_offsets = vec![Vec::new(); audio.len()];
+    let mut audio_sizes = vec![Vec::new(); audio.len()];
+    for (index, track) in audio.iter().enumerate() {
         for packet in &track.packets {
-            audio_offsets.push(file.stream_position()? as u32);
+            audio_offsets[index].push(file.stream_position()? as u32);
             file.write_all(packet)?;
-            audio_sizes.push(packet.len() as u32);
+            audio_sizes[index].push(packet.len() as u32);
         }
     }
     let data_end = file.stream_position()?;
@@ -85,21 +102,16 @@ pub fn write_h264_mp4(
     file.seek(SeekFrom::Start(data_end))?;
 
     let durations = sample_durations(&samples);
-    let moov = moov(
-        width,
-        height,
-        &sps,
-        &pps,
-        &durations,
-        &sizes,
-        &offsets,
-        &samples,
-        audio.map(|track| AudioWrite {
+    let audio_writes: Vec<AudioWrite<'_>> = audio
+        .iter()
+        .enumerate()
+        .map(|(index, track)| AudioWrite {
             track,
-            offsets: &audio_offsets,
-            sizes: &audio_sizes,
-        }),
-    );
+            offsets: &audio_offsets[index],
+            sizes: &audio_sizes[index],
+        })
+        .collect();
+    let moov = moov(width, height, &params, &durations, &sizes, &offsets, &samples, &audio_writes);
     file.write_all(&moov)?;
     file.flush()?;
     let _ = data_start;
@@ -146,23 +158,36 @@ pub(crate) fn split_nals(bytes: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
-fn to_avcc(packet: &[u8], sps: &mut Vec<u8>, pps: &mut Vec<u8>) -> Vec<u8> {
+/// Annex-B (start codes) to the length-prefixed form MP4 stores, taking the
+/// parameter sets out into `params` (they go in the sample description).
+fn to_length_prefixed(packet: &[u8], params: &mut ParamSets) -> Vec<u8> {
     let nals = split_nals(packet);
     if nals.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     for nal in nals {
-        if nal.is_empty() {
+        if nal.is_empty() || (params.hevc && nal.len() < 2) {
             continue;
         }
-        let kind = nal[0] & 0x1f;
-        if kind == 7 && sps.is_empty() {
-            *sps = nal.to_vec();
-        } else if kind == 8 && pps.is_empty() {
-            *pps = nal.to_vec();
-        }
-        if kind == 7 || kind == 8 || kind == 6 {
+        let keep = if params.hevc {
+            match (nal[0] >> 1) & 0x3f {
+                32 => set_once(&mut params.vps, nal),
+                33 => set_once(&mut params.sps, nal),
+                34 => set_once(&mut params.pps, nal),
+                // Access unit delimiters and SEI carry nothing a player needs.
+                35 | 39 | 40 => false,
+                _ => true,
+            }
+        } else {
+            match nal[0] & 0x1f {
+                7 => set_once(&mut params.sps, nal),
+                8 => set_once(&mut params.pps, nal),
+                6 => false,
+                _ => true,
+            }
+        };
+        if !keep {
             continue;
         }
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -171,8 +196,75 @@ fn to_avcc(packet: &[u8], sps: &mut Vec<u8>, pps: &mut Vec<u8>) -> Vec<u8> {
     out
 }
 
-fn nal_key(packet: &[u8]) -> bool {
-    split_nals(packet).iter().any(|nal| nal.first().copied().unwrap_or(0) & 0x1f == 5)
+/// Stores the first copy of a parameter set; never keeps it in the sample.
+fn set_once(slot: &mut Vec<u8>, nal: &[u8]) -> bool {
+    if slot.is_empty() {
+        *slot = nal.to_vec();
+    }
+    false
+}
+
+fn nal_key(packet: &[u8], hevc: bool) -> bool {
+    split_nals(packet).iter().any(|nal| {
+        let head = nal.first().copied().unwrap_or(0);
+        if hevc {
+            (16..=21).contains(&((head >> 1) & 0x3f))
+        } else {
+            head & 0x1f == 5
+        }
+    })
+}
+
+/// A NAL unit's payload without the emulation-prevention bytes (the 03 in
+/// 00 00 03), so its bit fields can be read.
+fn unescape(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut zeros = 0;
+    for &byte in nal {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        out.push(byte);
+    }
+    out
+}
+
+/// The HEVC decoder configuration record (`hvcC`), built from the stream's
+/// VPS, SPS and PPS. Profile, tier and level are copied from the SPS.
+fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
+    let rbsp = unescape(sps);
+    // Byte 2: VPS id, max sub-layers - 1, temporal id nesting. Bytes 3-14:
+    // the general profile, tier and level, laid out as hvcC wants them.
+    let mut ptl = [0u8; 12];
+    if rbsp.len() >= 15 {
+        ptl.copy_from_slice(&rbsp[3..15]);
+    } else {
+        ptl[0] = 0x01; // Main profile
+        ptl[1] = 0x60; // compatible with Main and Main 10
+        ptl[11] = 120; // level 4
+    }
+    let sub_layers = rbsp.get(2).map(|b| ((b >> 1) & 0x07) + 1).unwrap_or(1);
+    let nesting = rbsp.get(2).map(|b| b & 1).unwrap_or(1);
+    let mut body = vec![1];
+    body.extend_from_slice(&ptl);
+    body.extend_from_slice(&0xF000u16.to_be_bytes()); // min spatial segmentation: unknown
+    body.push(0xFC); // parallelism: unknown
+    body.push(0xFC | 1); // 4:2:0
+    body.push(0xF8); // 8-bit luma
+    body.push(0xF8); // 8-bit chroma
+    body.extend_from_slice(&0u16.to_be_bytes()); // average frame rate: unknown
+    // Variable frame rate, temporal layers, nesting, 4-byte NAL lengths.
+    body.push((sub_layers.min(7) << 3) | (nesting << 2) | 3);
+    body.push(3);
+    for (kind, nal) in [(32u8, vps), (33, sps), (34, pps)] {
+        body.push(0x80 | kind);
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+        body.extend_from_slice(nal);
+    }
+    body
 }
 
 fn sample_durations(samples: &[AvccSample]) -> Vec<u32> {
@@ -217,19 +309,19 @@ struct AudioWrite<'a> {
 fn moov(
     width: u32,
     height: u32,
-    sps: &[u8],
-    pps: &[u8],
+    params: &ParamSets,
     durations: &[u32],
     sizes: &[u32],
     offsets: &[u32],
     samples: &[AvccSample],
-    audio: Option<AudioWrite<'_>>,
+    audio: &[AudioWrite<'_>],
 ) -> Vec<u8> {
     let duration = durations.iter().map(|d| *d as u64).sum::<u64>();
     let video_ms = duration * 1000 / TIMESCALE as u64;
     let audio_ms = audio
-        .as_ref()
+        .iter()
         .map(|audio| audio.track.packets.len() as u64 * 1024 * 1000 / audio.track.sample_rate.max(1) as u64)
+        .max()
         .unwrap_or(0);
     let movie_ms = video_ms.max(audio_ms);
     let mut mvhd = Vec::new();
@@ -248,29 +340,39 @@ fn moov(
         0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0,
     ]);
     mvhd.extend_from_slice(&[0u8; 24]);
-    mvhd.extend_from_slice(&(if audio.is_some() { 3u32 } else { 2u32 }).to_be_bytes());
+    mvhd.extend_from_slice(&(2 + audio.len() as u32).to_be_bytes());
 
-    let trak = trak(width, height, sps, pps, durations, sizes, offsets, samples, duration);
+    let trak = trak(width, height, params, durations, sizes, offsets, samples, duration);
     let mut body = box_wrap(b"mvhd", &mvhd);
     body.extend_from_slice(&trak);
-    if let Some(audio) = audio {
-        body.extend_from_slice(&audio_trak(audio.track, audio.offsets, audio.sizes));
+    let grouped = audio.len() > 1;
+    for (index, audio) in audio.iter().enumerate() {
+        body.extend_from_slice(&audio_trak(
+            audio.track,
+            2 + index as u32,
+            index == 0,
+            grouped,
+            audio.offsets,
+            audio.sizes,
+        ));
     }
     box_wrap(b"moov", &body)
 }
 
-fn audio_trak(track: &AacTrack, offsets: &[u32], sizes: &[u32]) -> Vec<u8> {
+/// `enabled`: played by default. `grouped`: one of several alternative audio
+/// tracks, of which players play only the enabled one.
+fn audio_trak(track: &AacTrack, id: u32, enabled: bool, grouped: bool, offsets: &[u32], sizes: &[u32]) -> Vec<u8> {
     let rate = track.sample_rate.max(1);
     let duration = track.packets.len() as u64 * 1024;
-    let mut tkhd = vec![0, 0, 0, 3];
+    let mut tkhd = vec![0, 0, 0, if enabled { 3 } else { 2 }];
     tkhd.extend_from_slice(&0u32.to_be_bytes());
     tkhd.extend_from_slice(&0u32.to_be_bytes());
-    tkhd.extend_from_slice(&2u32.to_be_bytes());
+    tkhd.extend_from_slice(&id.to_be_bytes());
     tkhd.extend_from_slice(&0u32.to_be_bytes());
     tkhd.extend_from_slice(&((duration * 1000 / rate as u64) as u32).to_be_bytes());
     tkhd.extend_from_slice(&0u64.to_be_bytes());
     tkhd.extend_from_slice(&0u16.to_be_bytes());
-    tkhd.extend_from_slice(&0u16.to_be_bytes());
+    tkhd.extend_from_slice(&(if grouped { 1u16 } else { 0 }).to_be_bytes());
     tkhd.extend_from_slice(&0x0100u16.to_be_bytes());
     tkhd.extend_from_slice(&0u16.to_be_bytes());
     tkhd.extend_from_slice(&[
@@ -292,7 +394,9 @@ fn audio_trak(track: &AacTrack, offsets: &[u32], sizes: &[u32]) -> Vec<u8> {
     hdlr.extend_from_slice(&0u32.to_be_bytes());
     hdlr.extend_from_slice(b"soun");
     hdlr.extend_from_slice(&[0u8; 12]);
-    hdlr.extend_from_slice(b"SoundHandler\0");
+    let label = if track.label.is_empty() { "SoundHandler" } else { &track.label };
+    hdlr.extend_from_slice(label.as_bytes());
+    hdlr.push(0);
 
     let mut smhd = vec![0, 0, 0, 0];
     smhd.extend_from_slice(&0u16.to_be_bytes());
@@ -394,8 +498,7 @@ fn descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
 fn trak(
     width: u32,
     height: u32,
-    sps: &[u8],
-    pps: &[u8],
+    params: &ParamSets,
     durations: &[u32],
     sizes: &[u32],
     offsets: &[u32],
@@ -420,7 +523,7 @@ fn trak(
     tkhd.extend_from_slice(&(width << 16).to_be_bytes());
     tkhd.extend_from_slice(&(height << 16).to_be_bytes());
 
-    let mdia = mdia(width, height, sps, pps, durations, sizes, offsets, samples, duration);
+    let mdia = mdia(width, height, params, durations, sizes, offsets, samples, duration);
     let mut body = box_wrap(b"tkhd", &tkhd);
     body.extend_from_slice(&mdia);
     box_wrap(b"trak", &body)
@@ -429,8 +532,7 @@ fn trak(
 fn mdia(
     width: u32,
     height: u32,
-    sps: &[u8],
-    pps: &[u8],
+    params: &ParamSets,
     durations: &[u32],
     sizes: &[u32],
     offsets: &[u32],
@@ -451,7 +553,7 @@ fn mdia(
     hdlr.extend_from_slice(&[0u8; 12]);
     hdlr.extend_from_slice(b"VideoHandler\0");
 
-    let minf = minf(width, height, sps, pps, durations, sizes, offsets, samples);
+    let minf = minf(width, height, params, durations, sizes, offsets, samples);
     let mut body = box_wrap(b"mdhd", &mdhd);
     body.extend_from_slice(&box_wrap(b"hdlr", &hdlr));
     body.extend_from_slice(&minf);
@@ -461,8 +563,7 @@ fn mdia(
 fn minf(
     width: u32,
     height: u32,
-    sps: &[u8],
-    pps: &[u8],
+    params: &ParamSets,
     durations: &[u32],
     sizes: &[u32],
     offsets: &[u32],
@@ -479,7 +580,7 @@ fn minf(
     let url = box_wrap(b"url ", &[0, 0, 0, 1]);
     dref.extend_from_slice(&url);
     let dinf = box_wrap(b"dinf", &box_wrap(b"dref", &dref));
-    let stbl = stbl(width, height, sps, pps, durations, sizes, offsets, samples);
+    let stbl = stbl(width, height, params, durations, sizes, offsets, samples);
     let mut body = box_wrap(b"vmhd", &vmhd);
     body.extend_from_slice(&dinf);
     body.extend_from_slice(&stbl);
@@ -489,14 +590,13 @@ fn minf(
 fn stbl(
     width: u32,
     height: u32,
-    sps: &[u8],
-    pps: &[u8],
+    params: &ParamSets,
     durations: &[u32],
     sizes: &[u32],
     offsets: &[u32],
     samples: &[AvccSample],
 ) -> Vec<u8> {
-    let stsd = box_wrap(b"stsd", &stsd(width, height, sps, pps));
+    let stsd = box_wrap(b"stsd", &stsd(width, height, params));
     let stts = box_wrap(b"stts", &stts(durations));
     let stsc = box_wrap(b"stsc", &stsc(samples.len() as u32));
     let stsz = box_wrap(b"stsz", &stsz(sizes));
@@ -511,8 +611,13 @@ fn stbl(
     box_wrap(b"stbl", &body)
 }
 
-fn stsd(width: u32, height: u32, sps: &[u8], pps: &[u8]) -> Vec<u8> {
+fn stsd(width: u32, height: u32, params: &ParamSets) -> Vec<u8> {
     let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    let (entry, name, config_kind, config): (&[u8; 4], &[u8; 5], &[u8; 4], Vec<u8>) = if params.hevc {
+        (b"hvc1", b"HEVC ", b"hvcC", hvcc(&params.vps, &params.sps, &params.pps))
+    } else {
+        (b"avc1", b"AVC1 ", b"avcC", avcc(&params.sps, &params.pps))
+    };
     let mut avc1 = vec![0u8; 6];
     avc1.extend_from_slice(&1u16.to_be_bytes());
     avc1.extend_from_slice(&[0u8; 16]);
@@ -524,12 +629,12 @@ fn stsd(width: u32, height: u32, sps: &[u8], pps: &[u8]) -> Vec<u8> {
     avc1.extend_from_slice(&1u16.to_be_bytes());
     let mut compressor = [0u8; 32];
     compressor[0] = 5;
-    compressor[1..6].copy_from_slice(b"AVC1 ");
+    compressor[1..6].copy_from_slice(name);
     avc1.extend_from_slice(&compressor);
     avc1.extend_from_slice(&0x0018u16.to_be_bytes());
     avc1.extend_from_slice(&0xffffu16.to_be_bytes());
-    avc1.extend_from_slice(&box_wrap(b"avcC", &avcc(sps, pps)));
-    body.extend_from_slice(&box_wrap(b"avc1", &avc1));
+    avc1.extend_from_slice(&box_wrap(config_kind, &config));
+    body.extend_from_slice(&box_wrap(entry, &avc1));
     body
 }
 
@@ -860,7 +965,7 @@ mod tests {
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clip.mp4");
-        let bytes = write_h264_mp4(&path, &frames, None).unwrap();
+        let bytes = write_h264_mp4(&path, &frames, &[]).unwrap();
         let data = std::fs::read(&path).unwrap();
         assert!(bytes > 32);
         assert_eq!(&data[4..8], b"ftyp");
@@ -881,6 +986,7 @@ mod tests {
         Arc::new(EncodedFrame {
             jpeg: Vec::new(),
             h264: h264.to_vec(),
+            hevc: false,
             keyframe,
             pts_ms,
             width: 1920,

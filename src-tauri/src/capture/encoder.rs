@@ -37,6 +37,7 @@ pub fn encode_frame(
     Ok(EncodedFrame {
         jpeg,
         h264: Vec::new(),
+        hevc: false,
         keyframe: false,
         pts_ms,
         width: tw,

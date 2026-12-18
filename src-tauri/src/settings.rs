@@ -35,13 +35,16 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             resolution: "1920x1080".into(),
-            fps: 30,
+            fps: 60,
             quality: "medium".into(),
             save_folder: default_save_folder().to_string_lossy().into_owned(),
             microphone: false,
             hotkeys: crate::models::Hotkeys::default(),
             start_with_windows: true,
             close_to_tray: true,
+            codec: "h264".into(),
+            audio_source: "game".into(),
+            separate_audio_tracks: false,
         }
     }
 }

@@ -11,10 +11,14 @@ pub mod h264;
 #[cfg(windows)]
 mod watermark;
 pub mod mp4;
+pub mod pace;
 pub mod phase;
 pub mod source;
 pub mod stub;
 pub mod thumb;
+#[cfg(windows)]
+pub mod tonemap;
+pub mod video;
 #[cfg(windows)]
 pub mod trim;
 #[cfg(windows)]

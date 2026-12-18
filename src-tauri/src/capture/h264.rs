@@ -32,14 +32,16 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MF_VERSION, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    MF_VERSION, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, MFSTARTUP_NOSOCKET, eAVEncCommonRateControlMode_CBR,
+    ICodecAPI, MFSTARTUP_NOSOCKET, MFVideoFormat_HEVC, MF_MT_MPEG2_PROFILE, eAVEncCommonRateControlMode_CBR,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::Foundation::{BOOL, RECT};
 
 use super::frame::EncodedFrame;
+use super::video::Codec;
 use super::mp4::split_nals;
 use super::watermark::Stamp;
 
@@ -88,7 +90,11 @@ pub struct HwEncoder {
     frame_index: u64,
     empty_streak: u32,
     needs_input: bool,
-    pending: Vec<Vec<u8>>,
+    /// Encoded pictures waiting to be handed out, with the time each was
+    /// submitted at (100 ns units). The encoder can hand a picture back a
+    /// frame or two after it was submitted, so the time travels with it.
+    pending: std::collections::VecDeque<(Vec<u8>, i64)>,
+    codec: Codec,
     input_w: u32,
     input_h: u32,
 }
@@ -103,11 +109,12 @@ impl HwEncoder {
         height: u32,
         fps: u32,
         bitrate: u32,
+        codec: Codec,
     ) -> Result<Self> {
         startup_media_foundation();
         let width = width.max(2) & !1;
         let height = height.max(2) & !1;
-        let fps = fps.clamp(1, 120);
+        let fps = fps.clamp(1, 240);
         let gop = fps.max(1);
 
         let video_device: ID3D11VideoDevice = device.cast().context("video device")?;
@@ -121,7 +128,7 @@ impl HwEncoder {
             output_views.push(output_view(&video_device, &enumerator, &texture)?);
             nv12.push(texture);
         }
-        let (encoder, events, async_encoder) = create_encoder(device, width, height, fps, bitrate, gop)?;
+        let (encoder, events, async_encoder) = create_encoder(device, width, height, fps, bitrate, gop, codec)?;
         let info = unsafe { encoder.GetOutputStreamInfo(0).context("output stream info")? };
         let provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
         let marked = match prepare_mark(device, &video_device, &enumerator, &nv12, width, height, fps) {
@@ -152,19 +159,21 @@ impl HwEncoder {
             frame_index: 0,
             empty_streak: 0,
             needs_input: !async_encoder,
-            pending: Vec::new(),
+            pending: std::collections::VecDeque::new(),
+            codec,
             input_w,
             input_h,
         })
     }
 
-    pub fn matches(&self, input_w: u32, input_h: u32, width: u32, height: u32, fps: u32, bitrate: u32) -> bool {
+    pub fn matches(&self, input_w: u32, input_h: u32, width: u32, height: u32, fps: u32, bitrate: u32, codec: Codec) -> bool {
         self.input_w == input_w
             && self.input_h == input_h
             && self.width == (width.max(2) & !1)
             && self.height == (height.max(2) & !1)
-            && self.fps == fps.clamp(1, 120)
+            && self.fps == fps.clamp(1, 240)
             && self.bitrate == bitrate
+            && self.codec == codec
     }
 
     pub fn encode(
@@ -254,23 +263,22 @@ impl HwEncoder {
         super::phase::set("read encoder output");
         self.drain_output()?;
         self.frame_index += 1;
-        let bytes = if self.pending.is_empty() {
-            Vec::new()
-        } else {
-            self.pending.remove(0)
-        };
-        if bytes.is_empty() {
+        let Some((bytes, time)) = self.pending.pop_front().filter(|(bytes, _)| !bytes.is_empty()) else {
             self.empty_streak += 1;
             if self.empty_streak > 90 {
                 anyhow::bail!("encoder stalled");
             }
             return Ok(None);
-        }
+        };
         self.empty_streak = 0;
-        let keyframe = force_key || nal_is_key(&bytes);
+        // The picture handed back may be an earlier one than the frame just
+        // submitted, so its keyframe flag and time come from the picture.
+        let keyframe = nal_is_key(&bytes, self.codec);
+        let pts_ms = if time > 0 { (time / 10_000) as u64 } else { pts_ms };
         Ok(Some(EncodedFrame {
             jpeg: Vec::new(),
             h264: bytes,
+            hevc: self.codec == Codec::Hevc,
             keyframe,
             pts_ms,
             width: self.width,
@@ -301,7 +309,7 @@ impl HwEncoder {
                 self.needs_input = true;
             } else if kind == METransformHaveOutput.0 as u32 {
                 if let Some(packet) = pull_output(&self.encoder, self.provides_samples)? {
-                    self.pending.push(packet);
+                    self.pending.push_back(packet);
                 }
             }
         }
@@ -315,7 +323,7 @@ impl HwEncoder {
         }
         for _ in 0..4 {
             match pull_output(&self.encoder, self.provides_samples) {
-                Ok(Some(packet)) => self.pending.push(packet),
+                Ok(Some(packet)) => self.pending.push_back(packet),
                 Ok(None) => break,
                 Err(err) => {
                     let message = err.to_string();
@@ -330,7 +338,7 @@ impl HwEncoder {
     }
 }
 
-fn pull_output(encoder: &IMFTransform, provides_samples: bool) -> Result<Option<Vec<u8>>> {
+fn pull_output(encoder: &IMFTransform, provides_samples: bool) -> Result<Option<(Vec<u8>, i64)>> {
     let mut buffer = MFT_OUTPUT_DATA_BUFFER::default();
     if !provides_samples {
         let info = unsafe { encoder.GetOutputStreamInfo(0)? };
@@ -358,6 +366,7 @@ fn pull_output(encoder: &IMFTransform, provides_samples: bool) -> Result<Option<
     let Some(sample) = sample else {
         return Ok(None);
     };
+    let time = unsafe { sample.GetSampleTime() }.unwrap_or(0);
     let contiguous = unsafe { sample.ConvertToContiguousBuffer()? };
     let mut ptr = std::ptr::null_mut();
     let mut len = 0u32;
@@ -372,7 +381,7 @@ fn pull_output(encoder: &IMFTransform, provides_samples: bool) -> Result<Option<
         unsafe { std::slice::from_raw_parts(ptr, len as usize).to_vec() }
     };
     unsafe { contiguous.Unlock()? };
-    Ok(Some(bytes))
+    Ok(Some((bytes, time)))
 }
 
 fn dxgi_sample(texture: &ID3D11Texture2D, pts_ms: u64, fps: u32) -> Result<IMFSample> {
@@ -594,7 +603,12 @@ fn create_encoder(
     fps: u32,
     bitrate: u32,
     gop: u32,
+    codec: Codec,
 ) -> Result<(IMFTransform, Option<IMFMediaEventGenerator>, bool)> {
+    let subtype = match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+    };
     let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     let input = MFT_REGISTER_TYPE_INFO {
@@ -603,7 +617,7 @@ fn create_encoder(
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: subtype,
     };
     let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
     unsafe {
@@ -624,12 +638,12 @@ fn create_encoder(
         unsafe { CoTaskMemFree(Some(activates_ptr as *const _)) };
     }
     if activates.is_empty() {
-        anyhow::bail!("no hardware H.264 encoder");
+        anyhow::bail!("no hardware {} encoder", if codec == Codec::Hevc { "HEVC" } else { "H.264" });
     }
 
     let mut last_err = String::from("encoder did not start");
     for activate in activates {
-        match activate_encoder(&activate, device, width, height, fps, bitrate, gop) {
+        match activate_encoder(&activate, device, width, height, fps, bitrate, gop, codec) {
             Ok(encoder) => return Ok(encoder),
             Err(err) => last_err = err.to_string(),
         }
@@ -645,6 +659,7 @@ fn activate_encoder(
     fps: u32,
     bitrate: u32,
     gop: u32,
+    codec: Codec,
 ) -> Result<(IMFTransform, Option<IMFMediaEventGenerator>, bool)> {
     let encoder: IMFTransform = unsafe { activate.ActivateObject().context("activate encoder")? };
     let attrs = unsafe { encoder.GetAttributes().context("encoder attributes")? };
@@ -676,12 +691,23 @@ fn activate_encoder(
             .context("set d3d manager")?;
     }
 
-    let out_type = video_type(MFVideoFormat_H264, width, height, fps)?;
+    // High profile (H.264) and Main (HEVC) give the best picture per bit
+    // that every decoder handles. An encoder that refuses the profile gets
+    // its default instead.
+    let (subtype, profile) = match codec {
+        Codec::H264 => (MFVideoFormat_H264, eAVEncH264VProfile_High.0 as u32),
+        Codec::Hevc => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32),
+    };
+    let out_type = video_type(subtype, width, height, fps)?;
     unsafe {
         out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-        encoder
-            .SetOutputType(0, &out_type, 0)
-            .context("encoder output type")?;
+        out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+        if encoder.SetOutputType(0, &out_type, 0).is_err() {
+            let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
+            encoder
+                .SetOutputType(0, &out_type, 0)
+                .context("encoder output type")?;
+        }
     }
     let in_type = video_type(MFVideoFormat_NV12, width, height, fps)?;
     unsafe {
@@ -689,16 +715,29 @@ fn activate_encoder(
             .SetInputType(0, &in_type, 0)
             .context("encoder input type")?;
     }
-    if let Ok(codec) = encoder.cast::<ICodecAPI>() {
-        let mode = windows::core::VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+    if let Ok(api) = encoder.cast::<ICodecAPI>() {
         let rate = windows::core::VARIANT::from(bitrate);
+        let peak = windows::core::VARIANT::from(bitrate.saturating_add(bitrate / 2));
         let group = windows::core::VARIANT::from(gop);
         let low = windows::core::VARIANT::from(1u32);
         unsafe {
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonRateControlMode, &mode);
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &rate);
-            let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &group);
-            let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &low);
+            // Variable bitrate around the target, up to 1.5x for a busy scene
+            // (smoke, grass, a fast turn), instead of a constant rate that
+            // starves those moments. Encoders without it keep constant rate.
+            let vbr = windows::core::VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+            if api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &vbr).is_ok() {
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &rate);
+                if api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &peak).is_err() {
+                    let cbr = windows::core::VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr);
+                }
+            } else {
+                let cbr = windows::core::VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &cbr);
+            }
+            let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &rate);
+            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &group);
+            let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &low);
         }
     }
     unsafe {
@@ -726,8 +765,13 @@ fn video_type(subtype: GUID, width: u32, height: u32, fps: u32) -> Result<IMFMed
     Ok(media)
 }
 
-fn nal_is_key(bytes: &[u8]) -> bool {
-    split_nals(bytes)
-        .iter()
-        .any(|nal| nal.first().copied().unwrap_or(0) & 0x1f == 5)
+fn nal_is_key(bytes: &[u8], codec: Codec) -> bool {
+    split_nals(bytes).iter().any(|nal| {
+        let head = nal.first().copied().unwrap_or(0);
+        match codec {
+            Codec::H264 => head & 0x1f == 5,
+            // HEVC random access points: BLA, IDR and CRA pictures.
+            Codec::Hevc => (16..=21).contains(&((head >> 1) & 0x3f)),
+        }
+    })
 }

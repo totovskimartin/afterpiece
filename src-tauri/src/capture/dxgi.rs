@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, GetForegroundWindow, IsIconic};
@@ -25,6 +25,7 @@ use crate::models::GameInfo;
 use super::frame::{EncodedFrame, Frame};
 use super::h264::HwEncoder;
 use super::source::FrameSource;
+use super::video::{clock, Codec, VideoOptions};
 use super::wgc::WindowCapture;
 
 /// After window capture fails for a window, wait this long before opening it again.
@@ -50,41 +51,24 @@ pub struct DxgiSource {
     window_failed: Option<(u64, std::time::Instant)>,
     monitor_retry: Option<std::time::Instant>,
     window_error: String,
+    /// The GPU has no hardware HEVC encoder: record H.264 instead.
+    hevc_unavailable: bool,
+    /// Set while the duplicated monitor is in HDR.
+    monitor_tone: Option<super::tonemap::ToneMapper>,
+    /// The HDR monitor picture mapped to 8-bit, for the encoder.
+    monitor_sdr: Option<(ID3D11Texture2D, u32, u32)>,
 }
 
 impl DxgiSource {
     pub fn open() -> Result<Self> {
-        let mut device = None;
-        let mut context = None;
-        let levels = [
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-        ];
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
+        // Start on the GPU that drives the monitor in front of the user.
+        let monitor = unsafe {
+            windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                GetForegroundWindow(),
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
             )
-            .context("D3D11CreateDevice")?;
-        }
-        let device = device.context("no D3D11 device")?;
-        let context = context.context("no D3D11 context")?;
-        // The hardware video encoder and window capture both use this device
-        // from their own worker threads. Without this lock, two threads can be
-        // inside the device at once, which corrupts or deadlocks it.
-        let guard: windows::Win32::Graphics::Direct3D11::ID3D11Multithread =
-            context.cast().context("D3D11 multithread")?;
-        unsafe {
-            let _ = guard.SetMultithreadProtected(true);
-        }
+        };
+        let (device, context) = create_device(adapter_for_monitor(monitor).as_ref())?;
         let mut src = Self {
             device,
             context,
@@ -101,6 +85,9 @@ impl DxgiSource {
             window_failed: None,
             monitor_retry: None,
             window_error: String::new(),
+            hevc_unavailable: false,
+            monitor_tone: None,
+            monitor_sdr: None,
         };
         // Monitor capture is refused while a fullscreen game owns the display
         // ("Access is denied"). That must not cost us the source: game windows
@@ -112,8 +99,56 @@ impl DxgiSource {
         Ok(src)
     }
 
+    /// On a PC with two GPUs (most gaming laptops), each monitor is driven
+    /// by one of them, and only that GPU can duplicate it. Move capture and
+    /// encoding to the GPU behind `monitor` when it is not the current one.
+    fn follow_monitor(&mut self, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<()> {
+        let Some(adapter) = adapter_for_monitor(monitor) else {
+            return Ok(());
+        };
+        let wanted = unsafe { adapter.GetDesc1()? }.AdapterLuid;
+        let dxgi_device: IDXGIDevice = self.device.cast()?;
+        let current = unsafe { dxgi_device.GetAdapter()?.GetDesc()? }.AdapterLuid;
+        if wanted.LowPart == current.LowPart && wanted.HighPart == current.HighPart {
+            return Ok(());
+        }
+        let (device, context) = create_device(Some(&adapter))?;
+        let name = String::from_utf16_lossy(&unsafe { adapter.GetDesc1()? }.Description);
+        eprintln!("capturing on {}", name.trim_end_matches('\0'));
+        self.duplication = None;
+        self.window = None;
+        self.encoder = None;
+        self.staging = None;
+        self.monitor_tone = None;
+        self.monitor_sdr = None;
+        self.device = device;
+        self.context = context;
+        Ok(())
+    }
+
     fn recreate(&mut self, target: Option<&GameInfo>) -> Result<()> {
         self.duplication = None;
+        let monitor = match desktop_origin(target) {
+            Some((x, y)) => unsafe {
+                windows::Win32::Graphics::Gdi::MonitorFromPoint(
+                    windows::Win32::Foundation::POINT { x, y },
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                )
+            },
+            None => {
+                let hwnd = target
+                    .map(|g| HWND(g.hwnd as *mut _))
+                    .filter(|h| !h.0.is_null())
+                    .unwrap_or_else(|| unsafe { GetForegroundWindow() });
+                unsafe {
+                    windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                        hwnd,
+                        windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY,
+                    )
+                }
+            }
+        };
+        self.follow_monitor(monitor)?;
         let output = if let Some((x, y)) = desktop_origin(target) {
             output_for_origin(&self.device, x, y)?
         } else {
@@ -130,8 +165,23 @@ impl DxgiSource {
         };
         let desc: DXGI_OUTPUT_DESC = unsafe { output.GetDesc()? };
         self.output_rect = desc.DesktopCoordinates;
-        let output1: IDXGIOutput1 = output.cast()?;
-        let duplication = unsafe { output1.DuplicateOutput(&self.device)? };
+        // An HDR monitor is duplicated in 16-bit float and mapped to SDR
+        // here; the 8-bit copy Windows would hand out looks washed out.
+        self.monitor_tone = None;
+        let hdr = super::tonemap::hdr_for_monitor(desc.Monitor)
+            .and_then(|info| super::tonemap::ToneMapper::new(&self.device, &self.context, info).ok());
+        let duplication = match (hdr, output.cast::<IDXGIOutput5>()) {
+            (Some(tone), Ok(output5)) => {
+                let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
+                let duplication = unsafe { output5.DuplicateOutput1(&self.device, 0, &formats)? };
+                self.monitor_tone = Some(tone);
+                duplication
+            }
+            _ => {
+                let output1: IDXGIOutput1 = output.cast()?;
+                unsafe { output1.DuplicateOutput(&self.device)? }
+            }
+        };
         self.duplication = Some(duplication);
         self.bound_key = binding_key(target);
         Ok(())
@@ -176,31 +226,89 @@ impl DxgiSource {
         crop: RECT,
         out_w: u32,
         out_h: u32,
-        fps: u32,
-        bitrate: u32,
+        options: &VideoOptions,
         pts_ms: u64,
     ) -> Result<Option<EncodedFrame>> {
+        let mut options = *options;
+        if self.hevc_unavailable {
+            options.codec = Codec::H264;
+        }
+        let bitrate = options.bitrate(out_w, out_h);
         let ready = self.encoder.as_ref().is_some_and(|encoder| {
-            encoder.matches(input_w, input_h, out_w, out_h, fps, bitrate)
+            encoder.matches(input_w, input_h, out_w, out_h, options.fps, bitrate, options.codec)
         });
         if !ready {
             super::phase::set("open video encoder");
-            self.encoder = Some(HwEncoder::open(
-                &self.device,
-                &self.context,
-                input_w,
-                input_h,
-                out_w,
-                out_h,
-                fps,
-                bitrate,
-            )?);
+            self.encoder = None;
+            let (device, context) = (self.device.clone(), self.context.clone());
+            let base = options;
+            let open = |codec: Codec| {
+                let mut options = base;
+                options.codec = codec;
+                HwEncoder::open(
+                    &device,
+                    &context,
+                    input_w,
+                    input_h,
+                    out_w,
+                    out_h,
+                    options.fps,
+                    options.bitrate(out_w, out_h),
+                    codec,
+                )
+            };
+            let encoder = match open(options.codec) {
+                Ok(encoder) => encoder,
+                Err(err) if options.codec == Codec::Hevc => {
+                    eprintln!("HEVC encoder unavailable ({err:#}); recording H.264");
+                    self.hevc_unavailable = true;
+                    options.codec = Codec::H264;
+                    open(Codec::H264)?
+                }
+                Err(err) => return Err(err),
+            };
+            eprintln!(
+                "encoding {out_w}x{out_h} at {} fps, {:?}, {:.1} Mbit/s",
+                options.fps,
+                options.codec,
+                options.bitrate(out_w, out_h) as f64 / 1e6
+            );
+            self.encoder = Some(encoder);
         }
         super::phase::set("encode frame");
         self.encoder
             .as_mut()
             .context("encoder")?
             .encode(texture, crop, pts_ms)
+    }
+
+    /// An HDR monitor frame drawn into an 8-bit texture of the same size.
+    fn map_monitor_hdr(&mut self, hdr: &ID3D11Texture2D, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+        let fits = self.monitor_sdr.as_ref().is_some_and(|(_, w, h)| *w == width && *h == height);
+        if !fits {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+                BindFlags: (windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0
+                    | windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }.context("HDR monitor copy")?;
+            self.monitor_sdr = Some((texture.context("HDR monitor copy")?, width, height));
+        }
+        let sdr = self.monitor_sdr.as_ref().map(|(texture, _, _)| texture.clone()).context("HDR monitor copy")?;
+        self.monitor_tone
+            .as_mut()
+            .context("HDR monitor frame without a tone mapper")?
+            .run(hdr, &sdr, width, height)?;
+        Ok(sdr)
     }
 
     fn window_target(&self, target: Option<&GameInfo>) -> Option<u64> {
@@ -226,14 +334,18 @@ impl DxgiSource {
     fn grab_window(
         &mut self,
         hwnd: u64,
-        fps: u32,
-        bitrate: u32,
-        max_w: u32,
-        max_h: u32,
+        options: &VideoOptions,
         pts_ms: u64,
     ) -> Result<Option<EncodedFrame>> {
         if self.window.as_ref().map(WindowCapture::hwnd) != Some(hwnd) {
             super::phase::set("open window capture");
+            let monitor = unsafe {
+                windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                    HWND(hwnd as *mut _),
+                    windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                )
+            };
+            self.follow_monitor(monitor)?;
             self.window = Some(WindowCapture::open(&self.device, &self.context, hwnd)?);
             self.encoder = None;
             // Let go of monitor capture while the window is captured, so a
@@ -243,7 +355,7 @@ impl DxgiSource {
         }
         let window = self.window.as_mut().context("window capture")?;
         super::phase::set("window frame");
-        let Some((texture, width, height)) = window.next_frame()? else {
+        let Some((texture, width, height, drawn_at)) = window.next_frame()? else {
             // A game draws all the time. A silent session (seen when the game
             // switches in or out of exclusive fullscreen) is reopened.
             if window.silent_for() > WINDOW_SILENCE {
@@ -257,9 +369,11 @@ impl DxgiSource {
             right: width as i32,
             bottom: height as i32,
         };
-        let (out_w, out_h) = fit_size(width, height, max_w, max_h);
+        let (out_w, out_h) = fit_size(width, height, options.max_w, options.max_h);
+        // Time the frame by when the game drew it, not when it was picked up.
+        let pts_ms = clock::ms_from_100ns(drawn_at).unwrap_or(pts_ms);
         super::phase::set("encode window frame");
-        match self.encode_gpu(&texture, width, height, crop, out_w, out_h, fps, bitrate, pts_ms) {
+        match self.encode_gpu(&texture, width, height, crop, out_w, out_h, options, pts_ms) {
             Ok(frame) => Ok(frame),
             Err(err) => {
                 self.encoder = None;
@@ -300,8 +414,7 @@ impl DxgiSource {
                 crop,
                 out_w,
                 out_h,
-                60,
-                12_000_000,
+                &tests::test_options(),
                 i as u64 * 16,
             ) {
                 Ok(Some(frame)) if !frame.h264.is_empty() => produced += 1,
@@ -321,6 +434,28 @@ impl DxgiSource {
 impl FrameSource for DxgiSource {
     fn backend_name(&self) -> &'static str {
         "dxgi"
+    }
+
+    fn notice(&self) -> Option<String> {
+        let black_for = self.window.as_ref()?.black_for();
+        super::wgc::should_warn_black(black_for).then(|| {
+            format!(
+                "The game's picture has been black for {} seconds. If this isn't a loading screen, the game may be blocking screen capture.",
+                black_for.unwrap_or_default().as_secs()
+            )
+        })
+    }
+
+    fn idle(&mut self) {
+        // Monitor capture always hands out the current screen, so only the
+        // game window has frames to collect between encodes.
+        if let Some(window) = self.window.as_mut() {
+            super::phase::set("collect window frames");
+            if window.poll().is_err() {
+                self.window = None;
+                self.encoder = None;
+            }
+        }
     }
 
     fn grab(&mut self, target: Option<&GameInfo>) -> Result<Option<Frame>> {
@@ -363,11 +498,7 @@ impl FrameSource for DxgiSource {
     fn grab_compressed(
         &mut self,
         target: Option<&GameInfo>,
-        fps: u32,
-        jpeg_quality: u8,
-        bitrate: u32,
-        max_w: u32,
-        max_h: u32,
+        options: &VideoOptions,
         pts_ms: u64,
     ) -> Result<Option<EncodedFrame>> {
         // A game window is captured on its own, through Windows.Graphics.Capture.
@@ -384,7 +515,7 @@ impl FrameSource for DxgiSource {
             let Some(hwnd) = self.window_target(target) else {
                 return Ok(None);
             };
-            return match self.grab_window(hwnd, fps, bitrate, max_w, max_h, pts_ms) {
+            return match self.grab_window(hwnd, options, pts_ms) {
                 Ok(frame) => {
                     self.window_error.clear();
                     Ok(frame)
@@ -463,19 +594,22 @@ impl FrameSource for DxgiSource {
         let crop = crop_rect(desc.Width, desc.Height, self.output_rect, target);
         let crop_w = (crop.right - crop.left).max(2) as u32;
         let crop_h = (crop.bottom - crop.top).max(2) as u32;
-        let (out_w, out_h) = fit_size(crop_w, crop_h, max_w, max_h);
-        let _ = jpeg_quality;
-        let encoded = self.encode_gpu(
-            &texture,
-            desc.Width,
-            desc.Height,
-            crop,
-            out_w,
-            out_h,
-            fps,
-            bitrate,
-            pts_ms,
-        );
+        let (out_w, out_h) = fit_size(crop_w, crop_h, options.max_w, options.max_h);
+        // LastPresentTime is when the screen last changed; zero when only the
+        // mouse moved.
+        let pts_ms = clock::ms_from_100ns(clock::ticks_to_100ns(info.LastPresentTime)).unwrap_or(pts_ms);
+        let texture = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            match self.map_monitor_hdr(&texture, desc.Width, desc.Height) {
+                Ok(sdr) => sdr,
+                Err(err) => {
+                    let _ = unsafe { duplication.ReleaseFrame() };
+                    return Err(err);
+                }
+            }
+        } else {
+            texture
+        };
+        let encoded = self.encode_gpu(&texture, desc.Width, desc.Height, crop, out_w, out_h, options, pts_ms);
         let frame = match encoded {
             Ok(frame) => frame,
             Err(err) => {
@@ -664,6 +798,65 @@ fn crop_to_window(frame: Frame, output: RECT, target: Option<&GameInfo>) -> Fram
     }
 }
 
+/// A D3D11 device on `adapter`, or on the default GPU without one.
+fn create_device(
+    adapter: Option<&windows::Win32::Graphics::Dxgi::IDXGIAdapter1>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut device = None;
+    let mut context = None;
+    let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0];
+    let adapter: Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter> = adapter.and_then(|a| a.cast().ok());
+    unsafe {
+        D3D11CreateDevice(
+            adapter.as_ref(),
+            if adapter.is_some() {
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            },
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .context("D3D11CreateDevice")?;
+    }
+    let device = device.context("no D3D11 device")?;
+    let context: ID3D11DeviceContext = context.context("no D3D11 context")?;
+    // The hardware video encoder and window capture both use this device
+    // from their own worker threads. Without this lock, two threads can be
+    // inside the device at once, which corrupts or deadlocks it.
+    let guard: windows::Win32::Graphics::Direct3D11::ID3D11Multithread =
+        context.cast().context("D3D11 multithread")?;
+    unsafe {
+        let _ = guard.SetMultithreadProtected(true);
+    }
+    Ok((device, context))
+}
+
+/// The GPU that drives a monitor.
+fn adapter_for_monitor(
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter1> {
+    let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1 =
+        unsafe { windows::Win32::Graphics::Dxgi::CreateDXGIFactory1() }.ok()?;
+    let mut adapter_index = 0;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_index) } {
+        adapter_index += 1;
+        let mut output_index = 0;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } {
+            output_index += 1;
+            if unsafe { output.GetDesc() }.is_ok_and(|desc| desc.Monitor == monitor) {
+                return Some(adapter);
+            }
+        }
+    }
+    None
+}
+
 fn output_for_origin(
     device: &ID3D11Device,
     x: i32,
@@ -725,6 +918,23 @@ fn output_for_window(
 mod tests {
     use super::*;
 
+    /// 1080p60 H.264 at medium quality, as most tests record.
+    pub(super) fn test_options() -> VideoOptions {
+        let codec = match std::env::var("AFTERPIECE_TEST_CODEC").as_deref() {
+            Ok("hevc") => Codec::Hevc,
+            _ => Codec::H264,
+        };
+        let fps = std::env::var("AFTERPIECE_TEST_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        VideoOptions {
+            fps,
+            quality: 1,
+            codec,
+            max_w: 1920,
+            max_h: 1080,
+            jpeg_quality: 75,
+        }
+    }
+
     #[test]
     fn encoder_size_is_a_multiple_of_16() {
         assert_eq!(fit_size(1574, 922, 1920, 1080), (1584, 922));
@@ -737,7 +947,7 @@ mod tests {
         let mut encoded = None;
         for i in 0..30 {
             match src
-                .grab_compressed(None, 60, 75, 12_000_000, 1920, 1080, i * 16)
+                .grab_compressed(None, &test_options(), i * 16)
                 .expect("grab")
             {
                 Some(frame) if !frame.h264.is_empty() => {
@@ -758,6 +968,131 @@ mod tests {
             elapsed.as_millis() < 1500,
             "encoder too slow: {produced} frames in {elapsed:?}"
         );
+    }
+
+    /// Times each step of a 60 fps capture loop at 1080p:
+    /// How fast a game window delivers frames, and how many of them the
+    /// engine's 60 fps schedule turns into video:
+    /// `AFTERPIECE_TEST_HWND=1234 cargo test window_rate -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn window_rate() {
+        use std::time::{Duration, Instant};
+        let hwnd: u64 = std::env::var("AFTERPIECE_TEST_HWND").expect("AFTERPIECE_TEST_HWND").parse().unwrap();
+        let mut src = DxgiSource::open().expect("dxgi");
+        // What the game draws: poll the window on its own for three seconds.
+        let mut window = WindowCapture::open(&src.device, &src.context, hwnd).expect("window capture");
+        let started = Instant::now();
+        let mut drawn = Vec::new();
+        while started.elapsed() < Duration::from_secs(3) {
+            if let Some((_, _, _, at)) = window.next_frame().expect("frame") {
+                drawn.push(at);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(window);
+        let gaps: Vec<f64> = drawn.windows(2).map(|w| (w[1] - w[0]) as f64 / 10_000.0).collect();
+        let mut sorted = gaps.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "game draws {:.1} fps (median gap {:.2} ms)",
+            drawn.len() as f64 / 3.0,
+            sorted.get(sorted.len() / 2).copied().unwrap_or(0.0)
+        );
+        // What the engine records from it, with the engine's own pacing.
+        let options = test_options();
+        let frame_dt = Duration::from_nanos(1_000_000_000 / options.fps as u64);
+        let mut clock = super::super::pace::FrameClock::new();
+        let mut grab_ms = Vec::new();
+        let mut produced_total = 0u32;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            let wait = clock.until_due();
+            if !wait.is_zero() {
+                src.idle();
+                std::thread::sleep(wait.min(super::super::pace::IDLE_STEP));
+                continue;
+            }
+            let t = Instant::now();
+            let produced = src
+                .grab_window(hwnd, &options, super::super::video::clock::now_ms())
+                .expect("grab")
+                .is_some();
+            if produced {
+                grab_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                produced_total += 1;
+            }
+            clock.settle(produced, frame_dt);
+            if !produced {
+                std::thread::sleep(super::super::pace::RETRY_STEP);
+            }
+        }
+        grab_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let at = |p: f64| grab_ms.get(((grab_ms.len().max(1) - 1) as f64 * p) as usize).copied().unwrap_or(0.0);
+        eprintln!(
+            "recorded {:.1} fps; a grab takes median {:.2} ms, p90 {:.2} ms, max {:.2} ms",
+            produced_total as f64 / 5.0,
+            at(0.5),
+            at(0.9),
+            at(1.0)
+        );
+    }
+
+    /// `cargo test capture_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn capture_timing() {
+        let mut src = DxgiSource::open().expect("dxgi");
+        let duplication = src.duplication.as_ref().expect("duplication").clone();
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        unsafe { duplication.AcquireNextFrame(1000, &mut info, &mut resource) }.expect("acquire");
+        let texture: ID3D11Texture2D = resource.expect("frame").cast().expect("texture");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let crop = crop_rect(desc.Width, desc.Height, src.output_rect, None);
+        let stats = |name: &str, mut ms: Vec<f64>| {
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let at = |p: f64| ms[((ms.len() - 1) as f64 * p) as usize];
+            eprintln!(
+                "{name}: median {:.2} ms, p90 {:.2} ms, max {:.2} ms",
+                at(0.5),
+                at(0.9),
+                at(1.0)
+            );
+        };
+        // Encode alone, back to back.
+        let mut encode_ms = Vec::new();
+        let mut produced = 0;
+        for i in 0..180u64 {
+            let t = std::time::Instant::now();
+            let out = src
+                .encode_gpu(&texture, desc.Width, desc.Height, crop, 1920, 1080, &test_options(), i * 16)
+                .expect("encode");
+            encode_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            produced += out.is_some() as u32;
+        }
+        stats("encode 1080p", encode_ms[10..].to_vec());
+        eprintln!("encoder returned {produced} pictures for 180 frames");
+        // The engine's pacing: work, then sleep the rest of a 1/60 s slot.
+        let frame_dt = std::time::Duration::from_nanos(1_000_000_000 / 60);
+        let started = std::time::Instant::now();
+        let mut slots = 0u32;
+        while started.elapsed() < std::time::Duration::from_secs(3) {
+            let tick = std::time::Instant::now();
+            let _ = src.encode_gpu(&texture, desc.Width, desc.Height, crop, 1920, 1080, &test_options(), 0);
+            let spent = tick.elapsed();
+            if spent < frame_dt {
+                std::thread::sleep(frame_dt - spent);
+            }
+            slots += 1;
+        }
+        eprintln!(
+            "paced loop: {slots} passes in {:.2}s = {:.1} per second",
+            started.elapsed().as_secs_f64(),
+            slots as f64 / started.elapsed().as_secs_f64()
+        );
+        let _ = unsafe { duplication.ReleaseFrame() };
     }
 
     /// Records a real window. Run with the window's handle, for example
@@ -787,7 +1122,7 @@ mod tests {
         while started.elapsed() < std::time::Duration::from_secs(3) {
             let pts = started.elapsed().as_millis() as u64;
             if let Some(frame) = src
-                .grab_compressed(Some(&game), 60, 75, 12_000_000, 1920, 1080, pts)
+                .grab_compressed(Some(&game), &test_options(), pts)
                 .expect("grab")
             {
                 if !frame.h264.is_empty() {
@@ -805,7 +1140,7 @@ mod tests {
         );
         assert!(frames.len() >= 2, "not enough frames");
         let path = std::env::temp_dir().join("afterpiece-window.mp4");
-        crate::capture::mp4::write_h264_mp4(&path, &frames, None).expect("mp4");
+        crate::capture::mp4::write_h264_mp4(&path, &frames, &[]).expect("mp4");
         let (width, height, bgra) =
             crate::capture::mp4::read_first_frame_bgra(&path).expect("decode");
         let mut rgb = image::RgbImage::new(width, height);
@@ -823,7 +1158,7 @@ mod tests {
         let mut frames = Vec::new();
         for i in 0..40u64 {
             if let Some(frame) = src
-                .grab_compressed(None, 60, 75, 12_000_000, 1920, 1080, i * 16)
+                .grab_compressed(None, &test_options(), i * 16)
                 .expect("grab")
             {
                 if !frame.h264.is_empty() {
@@ -837,7 +1172,7 @@ mod tests {
         }
         assert!(frames.len() >= 4, "not enough frames");
         let path = std::env::temp_dir().join("afterpiece-watermark.mp4");
-        crate::capture::mp4::write_h264_mp4(&path, &frames, None).expect("mp4");
+        crate::capture::mp4::write_h264_mp4(&path, &frames, &[]).expect("mp4");
         let (width, height, bgra) =
             crate::capture::mp4::read_first_frame_bgra(&path).expect("decode");
         let mut lime = 0u32;

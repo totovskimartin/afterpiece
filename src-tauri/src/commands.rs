@@ -33,6 +33,7 @@ pub async fn save_settings(
         crate::hotkeys::apply(&app, &hotkeys).map_err(|e| e.to_string())?;
         #[cfg(desktop)]
         crate::session::apply_autostart(&app, settings.start_with_windows)?;
+        crate::allow_clip_folder(&app, &settings.save_folder);
         engine.update_settings(settings).map_err(|e| e.to_string())
     })
     .await

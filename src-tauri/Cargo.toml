@@ -1,6 +1,6 @@
 [package]
 name = "afterpiece"
-version = "0.1.2"
+version = "0.1.3"
 description = "Windows game capture with a rolling replay buffer"
 authors = ["Afterpiece"]
 edition = "2021"
@@ -31,7 +31,16 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.58"
 windows = { version = "0.58", features = [
+  "implement",
+  "Win32_Devices_Display",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_System_Performance",
+  "Win32_Security",
+  "Win32_System_Registry",
+  "Win32_System_Variant",
+  "Win32_System_Com_StructuredStorage",
   "Foundation",
   "Graphics",
   "Graphics_Capture",

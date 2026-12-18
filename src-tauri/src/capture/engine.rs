@@ -49,6 +49,10 @@ pub struct Engine {
     loop_tick: Mutex<Instant>,
     loop_generation: std::sync::atomic::AtomicU64,
     last_frame_at: Mutex<Option<Instant>>,
+    /// The game whose sound is recorded (its process id), or 0 for
+    /// everything the PC plays.
+    #[cfg(windows)]
+    audio_target: super::wasapi::AudioTarget,
 }
 
 struct SaveGuard<'a>(&'a AtomicBool);
@@ -105,6 +109,8 @@ impl Engine {
             loop_tick: Mutex::new(Instant::now()),
             loop_generation: std::sync::atomic::AtomicU64::new(0),
             last_frame_at: Mutex::new(None),
+            #[cfg(windows)]
+            audio_target: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         })
     }
 
@@ -360,11 +366,23 @@ impl Engine {
             .saturating_sub(frames.first().unwrap().pts_ms);
         let actual_secs = ((actual_ms + 500) / 1000).max(1) as u32;
         let mic_on = settings.microphone;
-        let mixed = {
+        // The sound starts where the first picture was drawn, to the
+        // millisecond, so both tracks begin together in the file.
+        let start_ms = frames.first().unwrap().pts_ms;
+        let (game_pcm, mic_pcm) = {
             let system = self.system_audio.lock().expect("system audio");
             let mic = self.audio.lock().expect("audio");
-            audio::mix_clip(&system, mic_on.then_some(&mic), actual_secs)
+            let mic_pcm = if mic_on { audio::since_48k(&mic, start_ms) } else { Vec::new() };
+            (audio::since_48k(&system, start_ms), mic_pcm)
         };
+        // Game and microphone on tracks of their own as well, for editing.
+        let separate = settings.separate_audio_tracks && mic_on && !mic_pcm.is_empty();
+        let extra_tracks = if separate {
+            vec![("Game audio", game_pcm.clone()), ("Microphone", mic_pcm.clone())]
+        } else {
+            Vec::new()
+        };
+        let mixed = audio::mix(game_pcm, mic_pcm);
         let audio_track = if mixed.is_empty() {
             None
         } else {
@@ -415,31 +433,40 @@ impl Engine {
             "{stem}.{}",
             if h264 { "mp4" } else { "avi" }
         ));
-        let aac = if h264 {
+        let aac: Vec<super::mp4::AacTrack> = if h264 {
             #[cfg(windows)]
             {
-                audio_track.as_ref().and_then(|track| match super::aac::encode(&track.pcm_i16, track.sample_rate, track.channels) {
+                let main_label = if mic_on { "Game and microphone" } else { "Game audio" };
+                let encode = |label: &str, pcm: &[i16]| match super::aac::encode(pcm, 48_000, 2) {
                     Ok(packets) if !packets.is_empty() => Some(super::mp4::AacTrack {
-                        sample_rate: track.sample_rate,
-                        channels: track.channels,
+                        sample_rate: 48_000,
+                        channels: 2,
                         packets,
+                        label: label.into(),
                     }),
                     Ok(_) => None,
                     Err(err) => {
                         eprintln!("aac unavailable: {err:#}");
                         None
                     }
-                })
+                };
+                let mut tracks = Vec::new();
+                if let Some(main) = audio_track.as_ref().and_then(|track| encode(main_label, &track.pcm_i16)) {
+                    tracks.push(main);
+                    tracks.extend(extra_tracks.iter().filter_map(|(label, pcm)| encode(label, pcm)));
+                }
+                tracks
             }
             #[cfg(not(windows))]
             {
-                None
+                let _ = &extra_tracks;
+                Vec::new()
             }
         } else {
-            None
+            Vec::new()
         };
         let bytes = if h264 {
-            super::mp4::write_h264_mp4(&path, frames, aac.as_ref())?
+            super::mp4::write_h264_mp4(&path, frames, &aac)?
         } else {
             avi::write_mjpeg_avi(&path, frames, settings.fps_clamped(), audio_track.as_ref())?
         };
@@ -499,10 +526,11 @@ pub fn spawn(app: AppHandle, engine: Arc<Engine>) {
     {
         let buffer = Arc::clone(&engine.system_audio);
         let stop = Arc::clone(&engine.stop);
+        let target = Arc::clone(&engine.audio_target);
         thread::Builder::new()
             .name("system-audio".into())
             .spawn(move || {
-                if let Err(err) = super::wasapi::capture_loop(buffer, stop) {
+                if let Err(err) = super::wasapi::capture_loop(buffer, stop, target) {
                     eprintln!("system audio unavailable: {err}");
                 }
             })
@@ -569,7 +597,7 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>, generation: u64) {
     let mut last_source_retry = Instant::now();
     let mut fps_window = Instant::now();
     let mut fps_count = 0u32;
-    let start = Instant::now();
+    let mut clock = super::pace::FrameClock::new();
 
     while !engine.stop.load(Ordering::Relaxed) && current(&engine) {
         let settings = engine.snapshot_settings();
@@ -604,6 +632,17 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>, generation: u64) {
             last_detect = Instant::now();
             super::phase::set("game detection");
             sticky = refresh_target(sticky, detect::detect_foreground_game());
+            // Game sound only: follow the locked game. No game, or the
+            // setting off: everything the PC plays.
+            #[cfg(windows)]
+            {
+                let pid = sticky
+                    .as_ref()
+                    .filter(|game| game.is_game && settings.game_audio_only())
+                    .map(|game| game.pid)
+                    .unwrap_or(0);
+                engine.audio_target.store(pid, Ordering::Relaxed);
+            }
             let recording = engine.recording.load(Ordering::Relaxed);
             let secs = if recording { engine.recording_secs() } else { 0 };
             let target = engine.snapshot_target();
@@ -623,21 +662,25 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>, generation: u64) {
         };
         let grab_target = manual.as_ref().or(sticky.as_ref());
 
-        let pts = start.elapsed().as_millis() as u64;
-        let (max_w, max_h) = settings.target_size(3840, 2160);
+        let pts = super::video::clock::now_ms();
+        let options = settings.video_options();
+        // Frames are due on a fixed 1/fps schedule. Until the next one is
+        // due, keep collecting what the game draws, so its newest picture is
+        // ready the moment the slot opens.
+        let wait = clock.until_due();
+        if !wait.is_zero() {
+            source.idle();
+            thread::sleep(wait.min(super::pace::IDLE_STEP));
+            continue;
+        }
+
+        let mut produced = false;
         super::phase::set("grab");
-        match source.grab_compressed(
-            grab_target,
-            fps,
-            settings.jpeg_quality(),
-            settings.video_bitrate(),
-            max_w,
-            max_h,
-            pts,
-        ) {
+        match source.grab_compressed(grab_target, &options, pts) {
             // A loop that was replaced while stuck must not add old frames.
             Ok(Some(_)) if !current(&engine) => break,
             Ok(Some(encoded)) => {
+                produced = true;
                 super::phase::set("store frame");
                 if let Ok(mut at) = engine.last_frame_at.lock() {
                     *at = Some(Instant::now());
@@ -704,7 +747,11 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>, generation: u64) {
                 && (engine.recording_secs() >= MAX_RECORD_SECS
                     || session_len >= MAX_RECORD_FRAMES
                     || session_bytes >= MAX_RECORD_BYTES);
+            let notice = source.notice();
             if let Ok(mut st) = engine.status.lock() {
+                if notice.is_some() {
+                    st.last_error = notice;
+                }
                 st.fps_actual = fps_count as f64 / fps_window.elapsed().as_secs_f64();
                 st.capturing = true;
                 st.wgc_available = detect::wgc_available();
@@ -721,9 +768,9 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>, generation: u64) {
             let _ = app.emit("status", engine.snapshot_status());
         }
 
-        let spent = tick.elapsed();
-        if spent < frame_dt {
-            thread::sleep(frame_dt - spent);
+        clock.settle(produced, frame_dt);
+        if !produced {
+            thread::sleep(super::pace::RETRY_STEP);
         }
     }
 }

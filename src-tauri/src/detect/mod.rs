@@ -3,6 +3,8 @@ pub(crate) mod games;
 
 #[cfg(windows)]
 mod windows_detect;
+#[cfg(windows)]
+mod windows_games;
 
 use crate::icon::{color_hex, identicon_png, official_icon_png, png_to_base64};
 use crate::models::GameInfo;
