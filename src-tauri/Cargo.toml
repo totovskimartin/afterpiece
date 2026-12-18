@@ -1,6 +1,6 @@
 [package]
 name = "afterpiece"
-version = "0.1.0"
+version = "0.1.1"
 description = "Windows game capture with a rolling replay buffer"
 authors = ["Afterpiece"]
 edition = "2021"

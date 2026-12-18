@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Afterpiece — save the play after it happens</title>
+    <meta
+      name="description"
+      content="Afterpiece is a Windows replay buffer. It saves the last stretch on a shortcut, and lets you trim the clip."
+    />
+    <meta name="theme-color" content="#07090c" />
+    <link rel="icon" href="favicon.png" type="image/png" />
+    <meta property="og:title" content="Afterpiece — save the play after it happens" />
+    <meta
+      property="og:description"
+      content="A Windows replay buffer. Hit a shortcut, keep the last stretch, then trim it down to the moment."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://totovskimartin.github.io/afterpiece/" />
+    <meta property="og:image" content="https://totovskimartin.github.io/afterpiece/app.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+    <script>
+      // Hide reveal-on-scroll sections only while script.js is on its way; if it never runs, show them.
+      document.documentElement.classList.add("js");
+      setTimeout(() => window.afterpieceReady || document.documentElement.classList.remove("js"), 3000);
+    </script>
+    <script src="script.js" defer></script>
+  </head>
+  <body>
+    <header class="nav">
+      <a class="brand" href="#top">
+        <svg class="mark" viewBox="0 0 1024 1024" aria-hidden="true">
+          <rect width="1024" height="1024" rx="260" fill="#c6f54a" />
+          <path
+            d="M560 250 A270 270 0 0 0 560 774"
+            fill="none"
+            stroke="#142006"
+            stroke-width="100"
+            stroke-linecap="round"
+          />
+          <path d="M500 340 L790 512 L500 684 Z" fill="#142006" />
+        </svg>
+        Afterpiece
+      </a>
+      <nav class="nav-links" aria-label="Site">
+        <a href="https://github.com/totovskimartin/afterpiece">GitHub</a>
+        <a class="nav-download" href="https://github.com/totovskimartin/afterpiece/releases/latest/download/Afterpiece-setup.exe">Download</a>
+      </nav>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <p class="eyebrow">Windows replay buffer</p>
+        <h1>Save the play after it happens.</h1>
+        <p class="lead">
+          Afterpiece keeps a rolling recording of your desktop while you play. Press a shortcut, and the last stretch is a clip you can watch, trim, and keep.
+        </p>
+        <div class="actions">
+          <a class="download" href="https://github.com/totovskimartin/afterpiece/releases/latest/download/Afterpiece-setup.exe">
+            Download for Windows
+          </a>
+          <p class="meta">
+            <span id="release">v0.1.1</span>
+            · Windows 10 and 11 · per-user install, no admin
+          </p>
+        </div>
+      </section>
+
+      <figure class="stage reveal">
+        <div class="frame">
+          <div
+            class="app"
+            id="demo"
+            role="img"
+            aria-label="The Afterpiece recordings library. Pressing F8 saves a new Counter-Strike 2 clip, which appears at the top of today's clips."
+          >
+            <aside class="app-side" aria-hidden="true">
+              <div class="app-brand">
+                <svg viewBox="0 0 1024 1024">
+                  <rect width="1024" height="1024" rx="260" fill="#c6f54a" />
+                  <path d="M560 250 A270 270 0 0 0 560 774" fill="none" stroke="#142006" stroke-width="100" stroke-linecap="round" />
+                  <path d="M500 340 L790 512 L500 684 Z" fill="#142006" />
+                </svg>
+                Afterpiece
+              </div>
+              <div class="app-nav on">
+                <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5" /><path d="M10 9.2v5.6l4.6-2.8z" class="fill" /></svg>
+                Recordings
+                <span class="app-pill" data-count>5</span>
+              </div>
+              <div class="app-nav">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="3.2" class="fill" /></svg>
+                Capture
+              </div>
+              <div class="app-nav app-settings">
+                <svg viewBox="0 0 24 24"><path class="fill" d="M19.4 13a7.6 7.6 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L15 3.5h-4l-.4 2.5a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.6 7.6 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.4 7.4 0 0 0 1.7 1l.4 2.5h4l.4-2.5a7.4 7.4 0 0 0 1.7-1l2.4 1 2-3.4zM13 15.2a3.2 3.2 0 1 1 0-6.4 3.2 3.2 0 0 1 0 6.4z" transform="translate(-1 0)" /></svg>
+                Settings
+              </div>
+            </aside>
+
+            <div class="app-main" aria-hidden="true">
+              <div class="app-head">
+                <div>
+                  <h2>Recordings</h2>
+                  <p><span data-count>5</span> clips</p>
+                </div>
+                <div class="app-actions">
+                  <span class="app-btn"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3" /><path d="m8.5 12.2 2.4 2.4 4.8-5" /></svg>Select</span>
+                  <span class="app-btn"><svg viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /></svg>Open folder</span>
+                </div>
+              </div>
+
+              <p class="app-day">Today</p>
+              <ul class="app-grid" id="today">
+                <li class="clip" data-clip>
+                  <div class="clip-thumb"><img src="assets/cs2-mirage.jpg" alt="" /><span class="clip-badge"><img src="assets/icon-cs2.png" alt="" /></span><span class="clip-trash"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12" /></svg></span><span class="clip-dur">30s</span></div>
+                  <div class="clip-body"><strong>Counter-Strike 2</strong><span>9:42 PM · 68.7 MB</span></div>
+                </li>
+                <li class="clip" data-clip>
+                  <div class="clip-thumb"><img src="assets/league.jpg" alt="" /><span class="clip-badge"><img src="assets/icon-lol.png" alt="" /></span><span class="clip-trash"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12" /></svg></span><span class="clip-dur">30s</span></div>
+                  <div class="clip-body"><strong>League of Legends</strong><span>8:15 PM · 68.7 MB</span></div>
+                </li>
+                <li class="clip" data-clip>
+                  <div class="clip-thumb"><img src="assets/cs2-dust.jpg" alt="" /><span class="clip-badge"><img src="assets/icon-cs2.png" alt="" /></span><span class="clip-trash"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12" /></svg></span><span class="clip-dur">15s</span></div>
+                  <div class="clip-body"><strong>Counter-Strike 2</strong><span>7:31 PM · 34.3 MB</span></div>
+                </li>
+              </ul>
+
+              <p class="app-day" data-flip>Yesterday</p>
+              <ul class="app-grid">
+                <li class="clip" data-clip>
+                  <div class="clip-thumb"><img src="assets/valorant.jpg" alt="" /><span class="clip-badge"><img src="assets/icon-val.png" alt="" /></span><span class="clip-trash"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12" /></svg></span><span class="clip-dur">1 min</span></div>
+                  <div class="clip-body"><strong>VALORANT</strong><span>11:13 PM · 137.3 MB</span></div>
+                </li>
+                <li class="clip" data-clip>
+                  <div class="clip-thumb"><img src="assets/rocket-league.jpg" alt="" /><span class="clip-badge"><img src="assets/icon-rl.png" alt="" /></span><span class="clip-trash"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12" /></svg></span><span class="clip-dur">15s</span></div>
+                  <div class="clip-body"><strong>Rocket League</strong><span>10:08 PM · 34.3 MB</span></div>
+                </li>
+              </ul>
+            </div>
+
+            <template id="new-clip">
+              <li class="clip is-new" data-clip>
+                <div class="clip-thumb">
+                  <img src="assets/cs2-shoot.jpg" alt="" />
+                  <video src="assets/cs2-shoot.webm" muted playsinline preload="auto"></video>
+                  <span class="clip-badge"><img src="assets/icon-cs2.png" alt="" /></span><span class="clip-trash"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12" /></svg></span><span class="clip-dur">15s</span><span class="clip-progress"></span>
+                </div>
+                <div class="clip-body"><strong>Counter-Strike 2</strong><span>9:58 PM · 34.3 MB</span></div>
+              </li>
+            </template>
+
+            <div class="app-toast" aria-hidden="true">
+              <span class="app-toast-mark"></span>
+              <span><strong>Clip saved</strong><em>15 seconds · Counter-Strike 2</em></span>
+            </div>
+            <div class="app-key" aria-hidden="true"><kbd>F8</kbd></div>
+            <svg class="app-cursor" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 2.5v17.2l4.6-4.3 2.9 6.6 3-1.3-2.9-6.5h6.3z" />
+            </svg>
+          </div>
+        </div>
+      </figure>
+
+      <section class="facts" aria-label="What it does">
+        <article class="reveal" style="--delay: 0.00s">
+          <h2>Rolling buffer</h2>
+          <p>The last stretch is already recorded before you decide the play was worth keeping.</p>
+        </article>
+        <article class="reveal" style="--delay: 0.08s">
+          <h2>Two shortcuts</h2>
+          <p>
+            Each one keeps a different length. By default <kbd>F8</kbd> saves the last 15 seconds and <kbd>Alt</kbd> <kbd>D</kbd> saves the last minute.
+          </p>
+        </article>
+        <article class="reveal" style="--delay: 0.16s">
+          <h2>Game audio</h2>
+          <p>Clips keep the sound of the game. Turn the microphone on when you want your voice in there too.</p>
+        </article>
+        <article class="reveal" style="--delay: 0.24s">
+          <h2>Then trim it</h2>
+          <p>Open a clip, cut it down to the moment, and leave the file in <span class="path">Videos\Afterpiece</span>.</p>
+        </article>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        <a href="https://github.com/totovskimartin/afterpiece/releases/latest">Latest release</a>
+        also includes an MSI build. WebView2 is already on current Windows 11 installs.
+      </p>
+    </footer>
+
+  </body>
+</html>

@@ -840,16 +840,22 @@ select {
   padding: 0;
 }
 
-.hotkey-slot {
-  display: flex;
-  gap: 12px;
+/* Both shortcut rows share one grid, so the label, length and key
+   columns line up whatever the label's width. */
+.hotkey-grid {
+  display: grid;
+  grid-template-columns: max-content max-content max-content;
+  gap: 8px 12px;
   align-items: center;
-  margin-bottom: 8px;
   font-size: 13px;
 }
 
+.hotkey-slot {
+  display: contents;
+}
+
 .hotkey-length {
-  width: auto;
+  width: 100%;
   flex: none;
 }
 
@@ -1349,9 +1355,9 @@ select {
     gap: 6px;
   }
 
-  .hotkey-slot {
-    flex-direction: column;
-    align-items: flex-start;
+  .hotkey-grid {
+    grid-template-columns: 1fr;
+    justify-items: start;
   }
 
   .hotkey-length {

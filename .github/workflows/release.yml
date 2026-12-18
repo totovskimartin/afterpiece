@@ -62,3 +62,14 @@ jobs:
             WebView2 is included in current Windows 11 installs. The setup can fetch it on Windows 10 if it is missing.
           releaseDraft: false
           prerelease: false
+
+      - name: Publish a stable installer name
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $exe = Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Filter *_x64-setup.exe | Select-Object -First 1
+          if (-not $exe) { throw "Installer not found" }
+          $dest = Join-Path $env:RUNNER_TEMP "Afterpiece-setup.exe"
+          Copy-Item $exe.FullName $dest
+          gh release upload "${{ needs.gate.outputs.tag }}" $dest --clobber

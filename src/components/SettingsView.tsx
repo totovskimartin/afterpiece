@@ -148,55 +148,57 @@ export function SettingsView({ settings, clipCount, onChange, onBrowse, onOpen }
               Reset
             </button>
           </div>
-          <div className="hotkey-slot">
-            <span>Save the last</span>
-            <select
-              className="hotkey-length"
-              aria-label="Clip length"
-              value={settings.hotkeys.seconds}
-              onChange={(event) =>
-                set({ hotkeys: { ...settings.hotkeys, seconds: Number(event.target.value) } })
-              }
-            >
-              {CLIP_LENGTHS.map((seconds) => (
-                <option key={seconds} value={seconds}>
-                  {formatClipLength(seconds, "long")}
-                </option>
-              ))}
-            </select>
-            <HotkeyButton
-              value={settings.hotkeys.save}
-              listening={listening === "save"}
-              onListen={() => {
-                setBindError(null);
-                setListening("save");
-              }}
-            />
-          </div>
-          <div className="hotkey-slot">
-            <span>And the last</span>
-            <select
-              className="hotkey-length"
-              aria-label="Second clip length"
-              value={settings.hotkeys.againSeconds || 60}
-              onChange={(event) =>
-                set({ hotkeys: { ...settings.hotkeys, againSeconds: Number(event.target.value) } })
-              }
-            >
-              {CLIP_LENGTHS.map((seconds) => (
-                <option key={seconds} value={seconds}>
-                  {formatClipLength(seconds, "long")}
-                </option>
-              ))}
-            </select>
-            <HotkeyButton
-              value={settings.hotkeys.saveAgain || "alt+KeyD"}
-              listening={listening === "again"}
-              onListen={() => {
-                setBindError(null);
-                setListening("again");
-              }}
-            />
+          <div className="hotkey-grid">
+            <div className="hotkey-slot">
+              <span>Save the last</span>
+              <select
+                className="hotkey-length"
+                aria-label="Clip length"
+                value={settings.hotkeys.seconds}
+                onChange={(event) =>
+                  set({ hotkeys: { ...settings.hotkeys, seconds: Number(event.target.value) } })
+                }
+              >
+                {CLIP_LENGTHS.map((seconds) => (
+                  <option key={seconds} value={seconds}>
+                    {formatClipLength(seconds, "long")}
+                  </option>
+                ))}
+              </select>
+              <HotkeyButton
+                value={settings.hotkeys.save}
+                listening={listening === "save"}
+                onListen={() => {
+                  setBindError(null);
+                  setListening("save");
+                }}
+              />
+            </div>
+            <div className="hotkey-slot">
+              <span>And the last</span>
+              <select
+                className="hotkey-length"
+                aria-label="Second clip length"
+                value={settings.hotkeys.againSeconds || 60}
+                onChange={(event) =>
+                  set({ hotkeys: { ...settings.hotkeys, againSeconds: Number(event.target.value) } })
+                }
+              >
+                {CLIP_LENGTHS.map((seconds) => (
+                  <option key={seconds} value={seconds}>
+                    {formatClipLength(seconds, "long")}
+                  </option>
+                ))}
+              </select>
+              <HotkeyButton
+                value={settings.hotkeys.saveAgain || "alt+KeyD"}
+                listening={listening === "again"}
+                onListen={() => {
+                  setBindError(null);
+                  setListening("again");
+                }}
+              />
+            </div>
           </div>
           {bindError ? <p className="hotkey-error">{bindError}</p> : null}
         </section>
