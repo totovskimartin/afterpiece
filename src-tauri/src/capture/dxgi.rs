@@ -25,6 +25,14 @@ use crate::models::GameInfo;
 use super::frame::{EncodedFrame, Frame};
 use super::h264::HwEncoder;
 use super::source::FrameSource;
+use super::wgc::WindowCapture;
+
+/// After window capture fails for a window, wait this long before opening it again.
+const WINDOW_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+/// A game window that sends no frames for this long gets a fresh capture session.
+const WINDOW_SILENCE: std::time::Duration = std::time::Duration::from_secs(3);
+/// After monitor capture is refused for a game, wait this long before asking again.
+const MONITOR_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub struct DxgiSource {
     device: ID3D11Device,
@@ -37,6 +45,11 @@ pub struct DxgiSource {
     bound_key: String,
     encoder: Option<HwEncoder>,
     encoder_failed: bool,
+    wgc_supported: bool,
+    window: Option<WindowCapture>,
+    window_failed: Option<(u64, std::time::Instant)>,
+    monitor_retry: Option<std::time::Instant>,
+    window_error: String,
 }
 
 impl DxgiSource {
@@ -64,6 +77,14 @@ impl DxgiSource {
         }
         let device = device.context("no D3D11 device")?;
         let context = context.context("no D3D11 context")?;
+        // The hardware video encoder and window capture both use this device
+        // from their own worker threads. Without this lock, two threads can be
+        // inside the device at once, which corrupts or deadlocks it.
+        let guard: windows::Win32::Graphics::Direct3D11::ID3D11Multithread =
+            context.cast().context("D3D11 multithread")?;
+        unsafe {
+            let _ = guard.SetMultithreadProtected(true);
+        }
         let mut src = Self {
             device,
             context,
@@ -75,8 +96,19 @@ impl DxgiSource {
             bound_key: String::new(),
             encoder: None,
             encoder_failed: false,
+            wgc_supported: wgc_available(),
+            window: None,
+            window_failed: None,
+            monitor_retry: None,
+            window_error: String::new(),
         };
-        src.recreate(None)?;
+        // Monitor capture is refused while a fullscreen game owns the display
+        // ("Access is denied"). That must not cost us the source: game windows
+        // are captured without it, and it is retried on the next grab that
+        // needs it.
+        if let Err(err) = src.recreate(None) {
+            eprintln!("monitor capture not available yet ({err:#}); will retry");
+        }
         Ok(src)
     }
 
@@ -152,6 +184,7 @@ impl DxgiSource {
             encoder.matches(input_w, input_h, out_w, out_h, fps, bitrate)
         });
         if !ready {
+            super::phase::set("open video encoder");
             self.encoder = Some(HwEncoder::open(
                 &self.device,
                 &self.context,
@@ -163,10 +196,80 @@ impl DxgiSource {
                 bitrate,
             )?);
         }
+        super::phase::set("encode frame");
         self.encoder
             .as_mut()
             .context("encoder")?
             .encode(texture, crop, pts_ms)
+    }
+
+    fn window_target(&self, target: Option<&GameInfo>) -> Option<u64> {
+        if !self.wgc_supported {
+            return None;
+        }
+        let game = target?;
+        if game.hwnd == 0 || desktop_origin(target).is_some() {
+            return None;
+        }
+        // A minimized window draws nothing; show the monitor until it is back.
+        if unsafe { IsIconic(HWND(game.hwnd as *mut _)).as_bool() } {
+            return None;
+        }
+        if let Some((failed, at)) = self.window_failed {
+            if failed == game.hwnd && at.elapsed() < WINDOW_RETRY {
+                return None;
+            }
+        }
+        Some(game.hwnd)
+    }
+
+    fn grab_window(
+        &mut self,
+        hwnd: u64,
+        fps: u32,
+        bitrate: u32,
+        max_w: u32,
+        max_h: u32,
+        pts_ms: u64,
+    ) -> Result<Option<EncodedFrame>> {
+        if self.window.as_ref().map(WindowCapture::hwnd) != Some(hwnd) {
+            super::phase::set("open window capture");
+            self.window = Some(WindowCapture::open(&self.device, &self.context, hwnd)?);
+            self.encoder = None;
+            // Let go of monitor capture while the window is captured, so a
+            // display mode change in the game cannot stall it.
+            self.duplication = None;
+            self.bound_key.clear();
+        }
+        let window = self.window.as_mut().context("window capture")?;
+        super::phase::set("window frame");
+        let Some((texture, width, height)) = window.next_frame()? else {
+            // A game draws all the time. A silent session (seen when the game
+            // switches in or out of exclusive fullscreen) is reopened.
+            if window.silent_for() > WINDOW_SILENCE {
+                anyhow::bail!("no frames for {}s", WINDOW_SILENCE.as_secs());
+            }
+            return Ok(None);
+        };
+        let crop = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        let (out_w, out_h) = fit_size(width, height, max_w, max_h);
+        super::phase::set("encode window frame");
+        match self.encode_gpu(&texture, width, height, crop, out_w, out_h, fps, bitrate, pts_ms) {
+            Ok(frame) => Ok(frame),
+            Err(err) => {
+                self.encoder = None;
+                if !self.encoder_failed {
+                    eprintln!("hardware encoder stalled ({err:#}); retrying");
+                    self.encoder_failed = true;
+                }
+                Ok(None)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -267,11 +370,62 @@ impl FrameSource for DxgiSource {
         max_h: u32,
         pts_ms: u64,
     ) -> Result<Option<EncodedFrame>> {
-        let key = binding_key(target);
-        if self.duplication.is_none() || self.bound_key != key {
-            self.recreate(target)?;
+        // A game window is captured on its own, through Windows.Graphics.Capture.
+        // Monitor capture (below) is for the desktop when no game is running.
+        let game_window = target.is_some_and(|g| g.hwnd != 0 && desktop_origin(target).is_none());
+        if game_window && self.wgc_supported {
+            // Locked to the game: only its window is recorded. While it gives
+            // nothing (minimized, or capture is reconnecting) the buffer gets
+            // nothing either, never the desktop or another app.
+            if self.duplication.take().is_some() {
+                self.bound_key.clear();
+                self.encoder = None;
+            }
+            let Some(hwnd) = self.window_target(target) else {
+                return Ok(None);
+            };
+            return match self.grab_window(hwnd, fps, bitrate, max_w, max_h, pts_ms) {
+                Ok(frame) => {
+                    self.window_error.clear();
+                    Ok(frame)
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    if message != self.window_error {
+                        eprintln!("game window capture failed for {hwnd:#x} ({message}); retrying");
+                        self.window_error = message;
+                    }
+                    super::phase::set("close window capture");
+                    self.window = None;
+                    self.encoder = None;
+                    self.window_failed = Some((hwnd, std::time::Instant::now()));
+                    Ok(None)
+                }
+            };
+        }
+        if self.window.take().is_some() {
             self.encoder = None;
         }
+        let key = binding_key(target);
+        if self.duplication.is_none() || self.bound_key != key {
+            // Monitor capture is refused while a game holds exclusive
+            // fullscreen. For a game, wait for window capture to come back
+            // rather than tearing the whole source down and starting over.
+            if self.monitor_retry.is_some_and(|at| at.elapsed() < MONITOR_RETRY) {
+                return Ok(None);
+            }
+            super::phase::set("bind monitor capture");
+            if let Err(err) = self.recreate(target) {
+                if game_window {
+                    self.monitor_retry = Some(std::time::Instant::now());
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            self.monitor_retry = None;
+            self.encoder = None;
+        }
+        super::phase::set("acquire monitor frame");
         let duplication = match self.duplication.as_ref() {
             Some(d) => d.clone(),
             None => bail!("no duplication"),
@@ -565,10 +719,8 @@ fn output_for_window(
 
 /// Windows.Graphics.Capture is the preferred game-capture API for exclusive
 /// fullscreen titles. DXGI Desktop Duplication is implemented in this slice
-/// because it is a complete GPU readback path; WGC (WinRT
-/// `GraphicsCaptureItem` + `Direct3D11CaptureFramePool` +
-/// `IDirect3DDevice` interop via `CreateDirect3D11DeviceFromDXGIDevice`)
-/// is the next backend to swap in behind `FrameSource`.
+/// because it is a complete GPU readback path. Game windows go through
+/// Windows.Graphics.Capture instead (see `wgc.rs`).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,6 +760,63 @@ mod tests {
         );
     }
 
+    /// Records a real window. Run with the window's handle, for example
+    /// `AFTERPIECE_TEST_HWND=919418 cargo test window_capture -- --ignored`.
+    #[test]
+    #[ignore]
+    fn window_capture_records_the_window() {
+        let hwnd: u64 = std::env::var("AFTERPIECE_TEST_HWND")
+            .expect("AFTERPIECE_TEST_HWND")
+            .parse()
+            .expect("hwnd");
+        let game = GameInfo {
+            name: "Test".into(),
+            process: "test.exe".into(),
+            exe_path: String::new(),
+            pid: 0,
+            hwnd,
+            source: "steam".into(),
+            color: String::new(),
+            icon_png_base64: None,
+            is_game: true,
+            steam_app_id: None,
+        };
+        let mut src = DxgiSource::open().expect("dxgi");
+        let mut frames = Vec::new();
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(3) {
+            let pts = started.elapsed().as_millis() as u64;
+            if let Some(frame) = src
+                .grab_compressed(Some(&game), 60, 75, 12_000_000, 1920, 1080, pts)
+                .expect("grab")
+            {
+                if !frame.h264.is_empty() {
+                    frames.push(std::sync::Arc::new(frame));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        assert!(src.window.is_some(), "window capture was not used");
+        eprintln!(
+            "{} frames from the window, {}x{}",
+            frames.len(),
+            frames.first().map_or(0, |f| f.width),
+            frames.first().map_or(0, |f| f.height)
+        );
+        assert!(frames.len() >= 2, "not enough frames");
+        let path = std::env::temp_dir().join("afterpiece-window.mp4");
+        crate::capture::mp4::write_h264_mp4(&path, &frames, None).expect("mp4");
+        let (width, height, bgra) =
+            crate::capture::mp4::read_first_frame_bgra(&path).expect("decode");
+        let mut rgb = image::RgbImage::new(width, height);
+        for (i, px) in bgra.chunks_exact(4).enumerate().take((width * height) as usize) {
+            rgb.put_pixel(i as u32 % width, i as u32 / width, image::Rgb([px[2], px[1], px[0]]));
+        }
+        let jpg = std::env::temp_dir().join("afterpiece-window.jpg");
+        rgb.save(&jpg).expect("jpeg");
+        eprintln!("wrote {path:?} and {jpg:?}");
+    }
+
     #[test]
     fn recording_carries_the_watermark() {
         let mut src = DxgiSource::open().expect("dxgi");
@@ -632,10 +841,10 @@ mod tests {
         let (width, height, bgra) =
             crate::capture::mp4::read_first_frame_bgra(&path).expect("decode");
         let mut lime = 0u32;
-        let x_end = (width as usize / 4).max(1);
-        let y_start = height as usize * 4 / 5;
-        for y in y_start..height as usize {
-            for x in 0..x_end {
+        let x_start = width as usize * 3 / 4;
+        let y_end = (height as usize / 5).max(1);
+        for y in 0..y_end {
+            for x in x_start..width as usize {
                 let at = (y * width as usize + x) * 4;
                 if at + 2 >= bgra.len() {
                     continue;
@@ -648,13 +857,13 @@ mod tests {
                 }
             }
         }
-        let corner_w = 220.min(width);
-        let corner_h = 80.min(height);
+        let corner_w = 260.min(width);
+        let corner_h = 100.min(height);
         let mut rgb = image::RgbImage::new(corner_w, corner_h);
-        let y0 = height.saturating_sub(corner_h);
+        let x0 = width.saturating_sub(corner_w);
         for y in 0..corner_h {
             for x in 0..corner_w {
-                let at = (((y0 + y) as usize) * width as usize + x as usize) * 4;
+                let at = ((y as usize) * width as usize + (x0 + x) as usize) * 4;
                 if at + 2 < bgra.len() {
                     rgb.put_pixel(x, y, image::Rgb([bgra[at + 2], bgra[at + 1], bgra[at]]));
                 }

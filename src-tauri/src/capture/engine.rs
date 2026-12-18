@@ -24,6 +24,13 @@ use super::source::{self, FrameSource};
 const MAX_RECORD_FRAMES: usize = 60 * 60 * 30;
 const MAX_RECORD_BYTES: usize = 1_600_000_000;
 const MAX_RECORD_SECS: u32 = 30 * 60;
+/// The capture loop runs every frame; this long without a pass means it is stuck.
+const LOOP_STALL: Duration = Duration::from_secs(3);
+/// This long stuck, the capture loop is replaced by a new one.
+const LOOP_RESTART: Duration = Duration::from_secs(6);
+/// A game draws all the time; this long without a frame from it means the
+/// buffer only holds old footage.
+const GAME_FRAME_GAP: Duration = Duration::from_secs(3);
 
 pub struct Engine {
     pub buffer: Mutex<ReplayBuffer>,
@@ -39,6 +46,9 @@ pub struct Engine {
     target: Mutex<Option<CaptureSource>>,
     session: Mutex<Vec<Arc<EncodedFrame>>>,
     session_started: Mutex<Option<Instant>>,
+    loop_tick: Mutex<Instant>,
+    loop_generation: std::sync::atomic::AtomicU64,
+    last_frame_at: Mutex<Option<Instant>>,
 }
 
 struct SaveGuard<'a>(&'a AtomicBool);
@@ -92,7 +102,45 @@ impl Engine {
             target: Mutex::new(None),
             session: Mutex::new(Vec::new()),
             session_started: Mutex::new(None),
+            loop_tick: Mutex::new(Instant::now()),
+            loop_generation: std::sync::atomic::AtomicU64::new(0),
+            last_frame_at: Mutex::new(None),
         })
+    }
+
+    pub fn report_error(&self, msg: String) {
+        set_error(self, msg);
+    }
+
+    /// Refuse to save footage that is known to be old, instead of quietly
+    /// writing the last frames from before capture stopped.
+    fn check_fresh(&self) -> Result<()> {
+        let stalled = self
+            .loop_tick
+            .lock()
+            .map(|tick| tick.elapsed() > LOOP_STALL)
+            .unwrap_or(false);
+        if stalled {
+            let step = super::phase::current().map(|(step, _)| step).unwrap_or("unknown");
+            bail!("Capture stopped responding (in {step}), so nothing new was saved. Restart Afterpiece and try again.");
+        }
+        let idle = self
+            .last_frame_at
+            .lock()
+            .ok()
+            .and_then(|at| *at)
+            .map(|at| at.elapsed());
+        let game = self.snapshot_status().game;
+        if let (Some(idle), Some(game)) = (idle, game.as_ref()) {
+            if game.is_game && idle > GAME_FRAME_GAP {
+                bail!(
+                    "No new frames from {} in the last {} seconds, so nothing was saved. If the game is minimized, switch back to it and try again.",
+                    game.name,
+                    idle.as_secs()
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn snapshot_status(&self) -> AppStatus {
@@ -184,6 +232,7 @@ impl Engine {
             120 => 120,
             _ => 15,
         };
+        self.check_fresh()?;
         let frames = {
             let buf = self.buffer.lock().expect("buffer");
             buf.snapshot_last(seconds)
@@ -459,13 +508,55 @@ pub fn spawn(app: AppHandle, engine: Arc<Engine>) {
             })
             .expect("spawn system audio");
     }
+    let watched = Arc::clone(&engine);
+    let watch_app = app.clone();
+    start_loop(app, engine);
+    // Reports a stalled capture loop, and replaces it when it stays stuck.
+    let _ = thread::Builder::new()
+        .name("capture-watchdog".into())
+        .spawn(move || {
+            let mut reported = false;
+            while !watched.stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(1));
+                let stuck_for = watched
+                    .loop_tick
+                    .lock()
+                    .map(|tick| tick.elapsed())
+                    .unwrap_or(Duration::ZERO);
+                let stalled = stuck_for > LOOP_STALL;
+                if stalled && !reported {
+                    let (step, held) = super::phase::current().unwrap_or(("unknown", Duration::ZERO));
+                    eprintln!("capture stalled in \"{step}\" for {:.1}s", held.as_secs_f32());
+                    reported = true;
+                } else if !stalled && reported {
+                    eprintln!("capture running again");
+                    reported = false;
+                }
+                // A call into the graphics driver that never returns cannot be
+                // interrupted. Leave that thread behind and capture on a new
+                // one with a fresh device; the old one exits if it ever wakes.
+                if stuck_for > LOOP_RESTART {
+                    eprintln!("capture stuck for {}s; starting it again", stuck_for.as_secs());
+                    if let Ok(mut tick) = watched.loop_tick.lock() {
+                        *tick = Instant::now();
+                    }
+                    start_loop(watch_app.clone(), Arc::clone(&watched));
+                }
+            }
+        });
+}
+
+/// Starts a capture loop that replaces any loop started before it.
+fn start_loop(app: AppHandle, engine: Arc<Engine>) {
+    let generation = engine.loop_generation.fetch_add(1, Ordering::SeqCst) + 1;
     thread::Builder::new()
         .name("replay-buffer".into())
-        .spawn(move || run_loop(app, engine))
+        .spawn(move || run_loop(app, engine, generation))
         .expect("spawn capture loop");
 }
 
-fn run_loop(app: AppHandle, engine: Arc<Engine>) {
+fn run_loop(app: AppHandle, engine: Arc<Engine>, generation: u64) {
+    let current = |engine: &Engine| engine.loop_generation.load(Ordering::SeqCst) == generation;
     let mut source: Box<dyn FrameSource> = source::create_source();
     {
         if let Ok(mut st) = engine.status.lock() {
@@ -475,18 +566,43 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>) {
     }
     let mut sticky: Option<GameInfo> = None;
     let mut last_detect = Instant::now() - Duration::from_secs(1);
+    let mut last_source_retry = Instant::now();
     let mut fps_window = Instant::now();
     let mut fps_count = 0u32;
     let start = Instant::now();
 
-    while !engine.stop.load(Ordering::Relaxed) {
+    while !engine.stop.load(Ordering::Relaxed) && current(&engine) {
         let settings = engine.snapshot_settings();
         let fps = settings.fps_clamped();
         let frame_dt = Duration::from_nanos(1_000_000_000 / fps as u64);
         let tick = Instant::now();
+        if let Ok(mut at) = engine.loop_tick.lock() {
+            *at = tick;
+        }
+
+        // Synthetic frames are a stand-in for when the GPU could not be
+        // reached. On Windows keep trying for real capture rather than
+        // filling clips with the test pattern.
+        if cfg!(windows)
+            && source.backend_name() == "synthetic"
+            && last_source_retry.elapsed() >= Duration::from_secs(5)
+        {
+            last_source_retry = Instant::now();
+            let fresh = source::create_source();
+            if fresh.backend_name() != "synthetic" {
+                source = fresh;
+                if let Ok(mut buf) = engine.buffer.lock() {
+                    *buf = ReplayBuffer::default();
+                }
+                if let Ok(mut st) = engine.status.lock() {
+                    st.capture_backend = source.backend_name().into();
+                }
+            }
+        }
 
         if last_detect.elapsed() >= Duration::from_millis(500) {
             last_detect = Instant::now();
+            super::phase::set("game detection");
             sticky = refresh_target(sticky, detect::detect_foreground_game());
             let recording = engine.recording.load(Ordering::Relaxed);
             let secs = if recording { engine.recording_secs() } else { 0 };
@@ -509,6 +625,7 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>) {
 
         let pts = start.elapsed().as_millis() as u64;
         let (max_w, max_h) = settings.target_size(3840, 2160);
+        super::phase::set("grab");
         match source.grab_compressed(
             grab_target,
             fps,
@@ -518,7 +635,13 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>) {
             max_h,
             pts,
         ) {
+            // A loop that was replaced while stuck must not add old frames.
+            Ok(Some(_)) if !current(&engine) => break,
             Ok(Some(encoded)) => {
+                super::phase::set("store frame");
+                if let Ok(mut at) = engine.last_frame_at.lock() {
+                    *at = Some(Instant::now());
+                }
                 match Ok::<_, anyhow::Error>(encoded) {
                     Ok(encoded) => {
                         if recording_now {
@@ -558,6 +681,7 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>) {
             Err(err) => {
                 set_error(&engine, format!("Capture: {err}"));
                 thread::sleep(Duration::from_millis(250));
+                super::phase::set("new capture source");
                 source = source::create_source();
                 if let Ok(mut st) = engine.status.lock() {
                     st.capture_backend = source.backend_name().into();
@@ -566,6 +690,7 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>) {
         }
 
         if fps_window.elapsed() >= Duration::from_secs(1) {
+            super::phase::set("status update");
             let recording = engine.recording.load(Ordering::Relaxed);
             let (session_len, session_bytes) = engine
                 .session
@@ -603,18 +728,29 @@ fn run_loop(app: AppHandle, engine: Arc<Engine>) {
     }
 }
 
+/// The game capture is locked to. A detected game stays the target until its
+/// process exits; only another game brought to the front takes over. Other
+/// apps never become the target, so with no game running, the desktop is.
 fn refresh_target(sticky: Option<GameInfo>, detected: Option<GameInfo>) -> Option<GameInfo> {
-    if let Some(current) = sticky.as_ref() {
-        if current.pid != 0 && detect::still_alive(current) {
-            if let Some(new) = detected.as_ref() {
-                if new.is_game && new.pid != current.pid {
-                    return detected;
-                }
-            }
-            return sticky;
+    let detected = detected.filter(|game| game.is_game);
+    let next = match sticky.as_ref() {
+        Some(current) if current.pid != 0 && detect::still_alive(current) => match detected {
+            // The same game: take its details again in case its window changed.
+            Some(new) if new.pid == current.pid => Some(new),
+            Some(new) if detect::is_foreground(new.hwnd) => Some(new),
+            _ => sticky.clone(),
+        },
+        _ => detected,
+    };
+    let before = sticky.as_ref().map(|game| (game.pid, game.name.clone()));
+    let after = next.as_ref().map(|game| (game.pid, game.name.clone()));
+    if before.as_ref().map(|b| b.0) != after.as_ref().map(|a| a.0) {
+        match &after {
+            Some((pid, name)) => eprintln!("capture locked to {name} (pid {pid})"),
+            None => eprintln!("no game running; capturing the desktop"),
         }
     }
-    detected
+    next
 }
 
 fn set_error(engine: &Engine, msg: String) {
@@ -687,4 +823,52 @@ pub fn save_and_emit(app: &AppHandle, engine: &Engine, seconds: u32, via: &str) 
         crate::overlay::present(hwnd, 0, 0, rec.duration_secs, &rec.game);
     }
     Ok(rec)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::refresh_target;
+    use crate::models::GameInfo;
+
+    fn app(name: &str, pid: u32, is_game: bool) -> GameInfo {
+        GameInfo {
+            name: name.into(),
+            process: format!("{name}.exe"),
+            exe_path: String::new(),
+            pid,
+            hwnd: 0,
+            source: "test".into(),
+            color: String::new(),
+            icon_png_base64: None,
+            is_game,
+            steam_app_id: None,
+        }
+    }
+
+    #[test]
+    fn capture_stays_locked_to_a_running_game() {
+        // This test process stands in for a running game.
+        let game = app("cs2", std::process::id(), true);
+        let locked = refresh_target(Some(game.clone()), Some(app("discord", 1, false)));
+        assert_eq!(locked.map(|g| g.name), Some("cs2".into()), "a non-game took over");
+        let locked = refresh_target(Some(game.clone()), None);
+        assert_eq!(locked.map(|g| g.name), Some("cs2".into()), "lost the game with nothing in front");
+        // Another game that is not in front does not take over either.
+        let locked = refresh_target(Some(game), Some(app("other", 2, true)));
+        assert_eq!(locked.map(|g| g.name), Some("cs2".into()), "a background game took over");
+    }
+
+    #[test]
+    fn non_games_are_never_the_target() {
+        assert!(refresh_target(None, Some(app("discord", 1, false))).is_none());
+        let found = refresh_target(None, Some(app("cs2", 3, true)));
+        assert_eq!(found.map(|g| g.name), Some("cs2".into()));
+    }
+
+    #[test]
+    fn an_exited_game_releases_the_lock() {
+        // Process ids are multiples of 4 on Windows, so this one never exists.
+        let gone = app("cs2", 0xFFFF_FFF1, true);
+        assert!(refresh_target(Some(gone), None).is_none());
+    }
 }

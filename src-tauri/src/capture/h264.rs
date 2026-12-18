@@ -179,6 +179,7 @@ impl HwEncoder {
             right: self.width as i32,
             bottom: self.height as i32,
         };
+        super::phase::set("convert frame");
         if self.marked.is_some() {
             let (color_view, convert, convert_enum, color, nv12_view) = {
                 let marked = self.marked.as_ref().unwrap();
@@ -200,6 +201,7 @@ impl HwEncoder {
                 dest,
             )?;
             flush_context(&self.video_context);
+            super::phase::set("draw watermark");
             self.marked.as_ref().unwrap().stamp.paint()?;
             let color_in = input_view_for(&convert_enum, &color)?;
             blit(
@@ -224,6 +226,7 @@ impl HwEncoder {
         }
         flush_context(&self.video_context);
 
+        super::phase::set("submit to encoder");
         let force_key = self.frame_index % self.gop as u64 == 0;
         if let Ok(codec) = self.encoder.cast::<ICodecAPI>() {
             let value = windows::core::VARIANT::from(if force_key { 1u32 } else { 0u32 });
@@ -248,6 +251,7 @@ impl HwEncoder {
             }
         }
         self.needs_input = false;
+        super::phase::set("read encoder output");
         self.drain_output()?;
         self.frame_index += 1;
         let bytes = if self.pending.is_empty() {

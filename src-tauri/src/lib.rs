@@ -119,11 +119,19 @@ pub fn run() {
                             };
                             // Windows repeats the hotkey while it is held. One hold saves one clip.
                             if hotkey_held.swap(true, Ordering::SeqCst) {
+                                eprintln!("hotkey {shortcut:?}: ignored, still held from the last press");
                                 return;
                             };
                             let app = handle.clone();
                             let engine = Arc::clone(&engine_hotkeys);
-                            let _ = engine::save_and_emit(&app, &engine, seconds, "hotkey");
+                            // In game nobody sees a dialog; leave the reason where the app shows it.
+                            match engine::save_and_emit(&app, &engine, seconds, "hotkey") {
+                                Ok(rec) => eprintln!("hotkey: saved {}", rec.path),
+                                Err(err) => {
+                                    eprintln!("hotkey: not saved: {err:#}");
+                                    engine.report_error(format!("{err:#}"));
+                                }
+                            }
                         })
                         .build(),
                 )?;

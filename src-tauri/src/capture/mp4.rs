@@ -888,3 +888,21 @@ mod tests {
         })
     }
 }
+
+#[cfg(all(test, windows))]
+mod clip_probe {
+    /// Writes a filmstrip of a saved clip, for checking what it shows:
+    /// `AFTERPIECE_TEST_CLIP=path cargo test clip_filmstrip -- --ignored`.
+    #[test]
+    #[ignore]
+    fn clip_filmstrip() {
+        let path = std::path::PathBuf::from(std::env::var("AFTERPIECE_TEST_CLIP").expect("AFTERPIECE_TEST_CLIP"));
+        let secs: u64 = std::env::var("AFTERPIECE_TEST_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+        let shots = super::filmstrip_jpegs(&path, 6, secs * 1000).expect("filmstrip");
+        for (i, jpg) in shots.iter().enumerate() {
+            let out = std::env::temp_dir().join(format!("afterpiece-strip-{i}.jpg"));
+            std::fs::write(&out, jpg).expect("write");
+            eprintln!("wrote {out:?}");
+        }
+    }
+}

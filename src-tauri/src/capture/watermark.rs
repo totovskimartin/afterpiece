@@ -48,7 +48,7 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    pub fn on_texture(texture: &ID3D11Texture2D, _width: u32, height: u32) -> Result<Self> {
+    pub fn on_texture(texture: &ID3D11Texture2D, width: u32, height: u32) -> Result<Self> {
         let surface: IDXGISurface = texture.cast().context("watermark surface")?;
         let d3d = unsafe { texture.GetDevice().context("watermark device")? };
         let dxgi: IDXGIDevice = d3d.cast().context("dxgi device")?;
@@ -104,8 +104,10 @@ impl Stamp {
         unsafe { layout.GetMetrics(&mut metrics).context("text metrics")? };
         let _ = letters;
 
-        let origin_x = margin;
-        let origin_y = height as f32 - margin - logo;
+        // Top-right corner: games keep health, money and chat at the bottom left.
+        let mark_w = logo + gap + metrics.widthIncludingTrailingWhitespace;
+        let origin_x = (width as f32 - margin - mark_w).max(margin);
+        let origin_y = margin;
         let text_x = origin_x + logo + gap;
         let text_y = origin_y;
 

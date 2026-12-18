@@ -12,6 +12,15 @@ pub struct ReplayBuffer {
 
 impl ReplayBuffer {
     pub fn push(&mut self, frame: EncodedFrame) -> Arc<EncodedFrame> {
+        // A clip has one picture size. When capture switches size (game window
+        // to monitor, or a resolution change), start over from the new size.
+        if self
+            .frames
+            .back()
+            .is_some_and(|last| last.width != frame.width || last.height != frame.height)
+        {
+            self.frames.clear();
+        }
         let frame = Arc::new(frame);
         self.frames.push_back(Arc::clone(&frame));
         self.trim();
@@ -102,6 +111,18 @@ mod tests {
             width: 16,
             height: 16,
         }
+    }
+
+    #[test]
+    fn a_new_picture_size_starts_over() {
+        let mut buf = ReplayBuffer::default();
+        for i in 0..5 {
+            buf.push(frame(i * 33));
+        }
+        let mut bigger = frame(200);
+        bigger.width = 32;
+        buf.push(bigger);
+        assert_eq!(buf.len(), 1);
     }
 
     #[test]

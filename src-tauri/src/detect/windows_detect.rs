@@ -29,10 +29,13 @@ use super::games::{
 use super::decorate;
 use crate::models::{CaptureSource, GameInfo};
 
+/// The game to capture: the window in front when it is a game, otherwise a
+/// game running elsewhere on screen. Other apps (a browser, Discord) are never
+/// returned, so capture stays on the game while you look at something else.
 pub fn detect() -> Option<GameInfo> {
     let hwnd = unsafe { GetForegroundWindow() };
     if let Some(info) = inspect_window(hwnd) {
-        if info.is_game || !is_excluded(stem(&info.process).as_str()) {
+        if info.is_game {
             return Some(decorate(info));
         }
     }
@@ -114,7 +117,9 @@ fn inspect_window(hwnd: HWND) -> Option<GameInfo> {
             source = "steam".into();
         }
     }
-    if is_excluded(&stem_name) && !is_game {
+    // Launchers, browsers and chat apps are never the game, even when Steam
+    // started them (the Steam client's own windows have Steam as parent).
+    if is_excluded(&stem_name) && lookup_known(&stem_name).is_none() {
         return None;
     }
 
@@ -134,9 +139,104 @@ fn inspect_window(hwnd: HWND) -> Option<GameInfo> {
     })
 }
 
+/// Looks through the open windows for a running game. One process snapshot
+/// serves the whole scan, and scans are at most every few seconds.
 fn best_visible_game() -> Option<GameInfo> {
-    // Foreground was not a game; do not scan every window (expensive). Stick to none.
-    None
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static LAST_SCAN: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST_SCAN.lock().unwrap_or_else(|err| err.into_inner());
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+            return None;
+        }
+        *last = Some(Instant::now());
+    }
+
+    let processes = process_table();
+    let mut hwnds = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(window_enum), LPARAM(&mut hwnds as *mut Vec<isize> as isize));
+    }
+    let mine = unsafe { GetCurrentProcessId() };
+    let mut best: Option<(i64, HWND)> = None;
+    for raw in hwnds {
+        let hwnd = HWND(raw as *mut _);
+        let Some(area) = game_window_area(hwnd, mine, &processes) else {
+            continue;
+        };
+        if best.is_none_or(|(top, _)| area > top) {
+            best = Some((area, hwnd));
+        }
+    }
+    let (_, hwnd) = best?;
+    inspect_window(hwnd).filter(|info| info.is_game)
+}
+
+/// A process id's parent and lower-case exe stem, for every running process.
+fn process_table() -> std::collections::HashMap<u32, (u32, String)> {
+    let mut table = std::collections::HashMap::new();
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return table;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, stem(&exe)));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(HANDLE(snap.0));
+    }
+    table
+}
+
+/// The window's area when it looks like a running game, from cheap signals
+/// only: a game engine's window class, a known game exe, or Steam as parent.
+fn game_window_area(
+    hwnd: HWND,
+    mine: u32,
+    processes: &std::collections::HashMap<u32, (u32, String)>,
+) -> Option<i64> {
+    if hwnd.0.is_null() || !unsafe { IsWindowVisible(hwnd).as_bool() } || cloaked(hwnd) {
+        return None;
+    }
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || pid == mine {
+        return None;
+    }
+    let class = window_class(hwnd);
+    let (parent, exe) = processes.get(&pid).cloned().unwrap_or_default();
+    let parent_steam = processes
+        .get(&parent)
+        .is_some_and(|(_, parent_exe)| parent_exe == "steam");
+    let known = lookup_known(&exe).is_some();
+    let engine_class = GAME_WINDOW_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c));
+    if !(known || engine_class || parent_steam) || (is_excluded(&exe) && !known) {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    let width = (rect.right - rect.left) as i64;
+    let height = (rect.bottom - rect.top) as i64;
+    if width < 320 || height < 240 {
+        return None;
+    }
+    Some(width * height)
 }
 
 fn window_text(hwnd: HWND) -> String {

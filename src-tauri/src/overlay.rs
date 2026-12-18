@@ -82,6 +82,11 @@ pub fn install(_app: &tauri::App) -> tauri::Result<()> {
 }
 
 pub fn present(anchor_hwnd: u64, fallback_x: i32, fallback_y: i32, seconds: u32, game: &str) {
+    // 3 means a game owns the display in exclusive fullscreen, where no other
+    // window can be drawn on top of it.
+    if let Ok(state) = unsafe { windows::Win32::UI::Shell::SHQueryUserNotificationState() } {
+        eprintln!("overlay: shown; screen state {}", state.0);
+    }
     let id = worker_id();
     if id == 0 {
         return;

@@ -98,6 +98,20 @@ pub fn decorate(mut game: GameInfo) -> GameInfo {
     game
 }
 
+/// Whether this window is the one in front.
+pub fn is_foreground(hwnd: u64) -> bool {
+    #[cfg(windows)]
+    {
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        hwnd != 0 && front.0 as usize as u64 == hwnd
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
 pub fn still_alive(game: &GameInfo) -> bool {
     #[cfg(windows)]
     {

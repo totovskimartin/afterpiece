@@ -11,6 +11,7 @@ pub mod h264;
 #[cfg(windows)]
 mod watermark;
 pub mod mp4;
+pub mod phase;
 pub mod source;
 pub mod stub;
 pub mod thumb;
@@ -21,6 +22,8 @@ pub mod wasapi;
 
 #[cfg(windows)]
 pub mod dxgi;
+#[cfg(windows)]
+pub mod wgc;
 
 #[cfg(test)]
 mod pipeline_tests {

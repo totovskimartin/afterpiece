@@ -110,25 +110,22 @@ unsafe fn open_encoder() -> Result<AacEncoder> {
 }
 
 unsafe fn bind_types(encoder: &IMFTransform, sample_rate: u32, channels: u16) -> Result<()> {
+    // Microsoft's AAC encoder wants its output type before its input type, and
+    // offers no output types until then, so the output type is built here.
+    let output = MFCreateMediaType().context("aac output type")?;
+    output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+    output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+    output.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+    output.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
+    output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)?;
+    // 20,000 bytes a second is 160 kbit/s, one of the rates the encoder accepts.
+    output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 20_000)?;
+    // Raw AAC frames; the MP4 writer adds the framing.
+    output.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+    encoder.SetOutputType(0, &output, 0).context("aac output")?;
     let input = pcm_type(sample_rate, channels)?;
     encoder.SetInputType(0, &input, 0).context("aac input")?;
-    let mut failure = None;
-    for index in 0..8u32 {
-        let kind = match encoder.GetOutputAvailableType(0, index) {
-            Ok(kind) => kind,
-            Err(_) => break,
-        };
-        let _ = kind.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0);
-        let _ = kind.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 20_000);
-        match encoder.SetOutputType(0, &kind, 0) {
-            Ok(()) => return Ok(()),
-            Err(err) => failure = Some(err),
-        }
-    }
-    match failure {
-        Some(err) => Err(err).context("aac output"),
-        None => anyhow::bail!("aac output"),
-    }
+    Ok(())
 }
 
 unsafe fn pcm_type(sample_rate: u32, channels: u16) -> Result<windows::Win32::Media::MediaFoundation::IMFMediaType> {
@@ -208,4 +205,20 @@ unsafe fn sample_bytes(sample: &windows::Win32::Media::MediaFoundation::IMFSampl
     };
     buffer.Unlock()?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn encodes_clip_audio() {
+        // One second of a 440 Hz tone, 48 kHz stereo, as the clip mixer produces.
+        let mut pcm = Vec::new();
+        for i in 0..48_000 {
+            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 8000.0) as i16;
+            pcm.push(v);
+            pcm.push(v);
+        }
+        let packets = super::encode(&pcm, 48_000, 2).expect("aac");
+        assert!(packets.len() > 30, "only {} packets", packets.len());
+    }
 }
